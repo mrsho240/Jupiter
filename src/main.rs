@@ -8,6 +8,9 @@ mod ui;
 use bevy::asset::{LoadState, RenderAssetUsages, UnapprovedPathMode};
 use bevy::camera::visibility::RenderLayers;
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::image::{
+    ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor,
+};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -17,7 +20,7 @@ use bevy_wc3::{
     Wc3Animation, Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
     Wc3TextureSlot,
 };
-use model::ModelSummary;
+use model::{ModelSummary, TextureRef};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -283,12 +286,19 @@ fn open_model(
     bindings.set_replaceable(1, images.add(solid_color([255, 3, 3, 255])));
     bindings.set_replaceable(2, images.add(solid_color([60, 0, 0, 255])));
     let folder = path.parent().unwrap_or(Path::new(""));
-    for (index, name) in &summary.textures {
-        match model::find_texture(folder, name) {
+    for texture in &summary.textures {
+        match model::find_texture(folder, &texture.path) {
             Some(file) => {
-                bindings.set_slot(Wc3TextureSlot::Bitmap(*index), assets.load(file));
+                let sampler = sampler(texture);
+                let image = assets
+                    .load_builder()
+                    .with_settings(move |settings: &mut ImageLoaderSettings| {
+                        settings.sampler = sampler.clone();
+                    })
+                    .load(file);
+                bindings.set_slot(Wc3TextureSlot::Bitmap(texture.index), image);
             }
-            None => viewing.missing.push(name.clone()),
+            None => viewing.missing.push(texture.path.clone()),
         }
     }
 
@@ -313,6 +323,22 @@ fn check_load_error(assets: Res<AssetServer>, mut viewing: ResMut<Viewing>) {
     if let LoadState::Failed(error) = assets.load_state(handle) {
         viewing.error = Some(error.to_string());
     }
+}
+
+/// วิธีอ่านภาพเมื่อตำแหน่งเกินขอบ: วนซ้ำหรือยืดขอบ ตามที่โมเดลกำหนด
+fn sampler(texture: &TextureRef) -> ImageSampler {
+    let mode = |wrap| {
+        if wrap {
+            ImageAddressMode::Repeat
+        } else {
+            ImageAddressMode::ClampToEdge
+        }
+    };
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: mode(texture.wrap_width),
+        address_mode_v: mode(texture.wrap_height),
+        ..ImageSamplerDescriptor::linear()
+    })
 }
 
 fn solid_color(rgba: [u8; 4]) -> Image {

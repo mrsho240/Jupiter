@@ -1,117 +1,430 @@
-//! อ่านข้อมูลจากไฟล์โมเดล และหาไฟล์โมเดล/texture ในโฟลเดอร์
+// ตอน build --release จะไม่มีหน้าต่างดำโผล่มาด้วย
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use bevy::math::Vec3;
-use std::error::Error;
-use std::fs;
+mod model;
+mod node_flags;
+mod ui;
+
+use bevy::asset::{LoadState, RenderAssetUsages, UnapprovedPathMode};
+use bevy::camera::visibility::RenderLayers;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::image::{
+    ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor,
+};
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::window::{FileDragAndDrop, PrimaryWindow};
+use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
+use bevy_wc3::{
+    Wc3Animation, Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
+    Wc3TextureSlot,
+};
+use model::{ModelSummary, TextureRef};
+use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
-use wc3::model::mdl::Read as _;
-use wc3::model::{visit_model, DynamicModel, Model, ModelVersion};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Mutex;
+use std::{env, fs, thread};
 
-pub struct ModelSummary {
-    pub vertices: usize,
-    pub center: Vec3,
-    pub radius: f32,
-    pub animations: Vec<String>,
-    /// (ลำดับ texture, path ในโมเดล)
-    pub textures: Vec<(usize, String)>,
+/// โฟลเดอร์ที่เปิดอยู่ และรายชื่อโมเดลในนั้น
+#[derive(Resource)]
+pub struct Library {
+    pub folder: Option<PathBuf>,
+    pub models: Vec<PathBuf>,
+    pub scanning: bool,
+    pub choosing: bool,
+    pub search: String,
+    sender: Sender<Found>,
+    receiver: Mutex<Receiver<Found>>,
 }
 
-pub fn load(path: &Path) -> Result<ModelSummary, Box<dyn Error>> {
-    let bytes = fs::read(path)?;
-    let model = if bytes.starts_with(b"MDLX") {
-        DynamicModel::decode_mdx(&bytes, 800)?
-    } else {
-        let source = std::str::from_utf8(&bytes)?;
-        DynamicModel::decode_mdl(source).map_err(|e| e.diagnostic(source).to_string())?
-    };
-    Ok(visit_model!(&model, |typed| summarize(typed)))
+/// ผลจากงานที่ทำอยู่เบื้องหลัง (หน้าต่างจะได้ไม่ค้าง)
+enum Found {
+    Chosen(Option<PathBuf>),
+    Models(PathBuf, Vec<PathBuf>),
 }
 
-fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
-    let vertices: Vec<Vec3> = model
-        .geosets()
-        .iter()
-        .flat_map(|geoset| geoset.vertices().to_vec())
-        .map(Vec3::from_array)
-        .collect();
-    let (center, radius) = framing(&vertices);
-    ModelSummary {
-        vertices: vertices.len(),
-        center,
-        radius,
-        animations: model
-            .sequences()
-            .iter()
-            .map(|s| s.name.text().to_string())
-            .collect(),
-        textures: model
-            .textures()
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.replaceable_id == 0)
-            .map(|(i, t)| (i, t.path.text().to_string()))
-            .filter(|(_, p)| !p.is_empty())
-            .collect(),
-    }
-}
-
-/// จุดกลางและขนาดสำหรับตั้งกล้อง
-///
-/// ใช้ค่ากลางและตัด 5% ที่อยู่ไกลสุดออก แผ่นเอฟเฟกต์ใหญ่ ๆ จะได้ไม่ทำให้กล้องเล็งพลาดตัวละคร
-fn framing(vertices: &[Vec3]) -> (Vec3, f32) {
-    if vertices.is_empty() {
-        return (Vec3::ZERO, 100.0);
-    }
-    let median = |axis: usize| {
-        let mut values: Vec<f32> = vertices.iter().map(|v| v[axis]).collect();
-        values.sort_by(f32::total_cmp);
-        values[values.len() / 2]
-    };
-    let center = Vec3::new(median(0), median(1), median(2));
-    let mut distances: Vec<f32> = vertices.iter().map(|v| v.distance(center)).collect();
-    distances.sort_by(f32::total_cmp);
-    let radius = distances[(distances.len() - 1) * 95 / 100];
-    (center, radius.max(1.0))
-}
-
-/// หา texture ข้างโมเดล: ลอง path เต็มก่อน แล้วค่อยลองแค่ชื่อไฟล์
-pub fn find_texture(folder: &Path, name: &str) -> Option<PathBuf> {
-    let name = name.replace('\\', "/");
-    let file_name = name.rsplit('/').next()?.to_string();
-    for candidate in [name, file_name] {
-        for ext in ["blp", "dds", "png", "tga"] {
-            let path = folder.join(Path::new(&candidate).with_extension(ext));
-            if path.is_file() {
-                return Some(path);
+impl Library {
+    pub fn choose_folder(&mut self) {
+        if self.choosing {
+            return;
+        }
+        self.choosing = true;
+        let sender = self.sender.clone();
+        let start = self.folder.clone();
+        thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose a model folder");
+            if let Some(start) = start {
+                dialog = dialog.set_directory(start);
             }
+            let _ = sender.send(Found::Chosen(dialog.pick_folder()));
+        });
+    }
+
+    pub fn open_folder(&mut self, folder: PathBuf) {
+        self.scanning = true;
+        if self.folder.as_ref() != Some(&folder) {
+            self.models.clear();
+            self.folder = Some(folder.clone());
+        }
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let models = model::find_models(&folder);
+            let _ = sender.send(Found::Models(folder, models));
+        });
+    }
+}
+
+/// โมเดลที่กำลังดูอยู่
+#[derive(Resource, Default)]
+pub struct Viewing {
+    pub path: Option<PathBuf>,
+    pub summary: Option<ModelSummary>,
+    pub missing: Vec<String>,
+    pub error: Option<String>,
+    handle: Option<Handle<Wc3ModelAsset>>,
+}
+
+/// พื้นที่ตรงกลางที่ใช้แสดง 3D (หน่วยเดียวกับตำแหน่งเมาส์)
+#[derive(Resource, Default)]
+pub struct ViewArea(pub Rect);
+
+#[derive(Message)]
+pub struct OpenModel(pub PathBuf);
+
+#[derive(Component)]
+pub struct OrbitCamera {
+    target: Vec3,
+    distance: f32,
+    yaw: f32,
+    pitch: f32,
+    min_distance: f32,
+}
+
+fn main() {
+    let (sender, receiver) = channel();
+    App::new()
+        .add_plugins((
+            DefaultPlugins
+                .set(AssetPlugin {
+                    // ให้เปิดไฟล์จากโฟลเดอร์ไหนก็ได้ในเครื่อง
+                    unapproved_path_mode: UnapprovedPathMode::Allow,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Jupiter".into(),
+                        ..default()
+                    }),
+                    ..default()
+                }),
+            Wc3BevyPlugin,
+            EguiPlugin::default(),
+        ))
+        .init_asset_loader::<node_flags::FixedModelLoader>()
+        .insert_resource(ClearColor(Color::srgb(0.13, 0.14, 0.17)))
+        .insert_resource(Library {
+            folder: None,
+            models: Vec::new(),
+            scanning: false,
+            choosing: false,
+            search: String::new(),
+            sender,
+            receiver: Mutex::new(receiver),
+        })
+        .init_resource::<Viewing>()
+        .init_resource::<ViewArea>()
+        .add_message::<OpenModel>()
+        .add_systems(Startup, setup)
+        .add_systems(EguiPrimaryContextPass, ui::draw)
+        .add_systems(
+            Update,
+            (
+                receive_background_work,
+                open_dropped,
+                open_model,
+                check_load_error,
+                orbit_camera,
+            )
+                .chain(),
+        )
+        .run();
+}
+
+fn setup(
+    mut commands: Commands,
+    mut egui_settings: ResMut<EguiGlobalSettings>,
+    mut library: ResMut<Library>,
+    mut open: MessageWriter<OpenModel>,
+) {
+    egui_settings.auto_create_primary_context = false;
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 5_000.0,
+            ..default()
+        },
+        Transform::from_xyz(1.0, -1.0, 2.0).looking_at(Vec3::ZERO, Vec3::Z),
+    ));
+    // กล้อง 3D วาดเฉพาะพื้นที่ตรงกลาง
+    commands.spawn((
+        Camera3d::default(),
+        Tonemapping::None,
+        Msaa::Sample4,
+        OrbitCamera {
+            target: Vec3::ZERO,
+            distance: 300.0,
+            yaw: FRAC_PI_2,
+            pitch: 0.25,
+            min_distance: 10.0,
+        },
+    ));
+    // กล้องสำหรับปุ่มและรายชื่อ วาดทับทั้งหน้าต่าง
+    commands.spawn((
+        PrimaryEguiContext,
+        Camera2d,
+        RenderLayers::none(),
+        Msaa::Sample4,
+        Camera {
+            order: 1,
+            clear_color: ClearColorConfig::None,
+            ..default()
+        },
+    ));
+
+    // เปิดจาก command line หรือเปิดโฟลเดอร์ล่าสุดให้
+    if let Some(arg) = env::args_os().nth(1) {
+        let path = std::path::absolute(&arg).unwrap_or_else(|_| arg.into());
+        open_path(path, &mut library, &mut open);
+    } else if let Some(folder) = last_folder() {
+        library.open_folder(folder);
+    }
+}
+
+/// ถ้าเป็นโฟลเดอร์ให้ค้นหาโมเดล ถ้าเป็นไฟล์ให้เปิดดูเลย
+fn open_path(path: PathBuf, library: &mut Library, open: &mut MessageWriter<OpenModel>) {
+    if path.is_dir() {
+        save_last_folder(&path);
+        library.open_folder(path);
+        return;
+    }
+    let already_listed = library
+        .folder
+        .as_ref()
+        .is_some_and(|folder| path.starts_with(folder));
+    if !already_listed && let Some(folder) = path.parent() {
+        library.open_folder(folder.to_path_buf());
+    }
+    open.write(OpenModel(path));
+}
+
+fn receive_background_work(mut library: ResMut<Library>) {
+    let found: Vec<Found> = library.receiver.lock().unwrap().try_iter().collect();
+    for item in found {
+        match item {
+            Found::Chosen(folder) => {
+                library.choosing = false;
+                if let Some(folder) = folder {
+                    save_last_folder(&folder);
+                    library.open_folder(folder);
+                }
+            }
+            // ถ้าเปลี่ยนโฟลเดอร์ไปแล้วระหว่างค้นหา ให้ทิ้งผลเก่า
+            Found::Models(folder, models) if library.folder.as_ref() == Some(&folder) => {
+                library.models = models;
+                library.scanning = false;
+            }
+            Found::Models(..) => {}
         }
     }
-    None
 }
 
-pub fn is_model(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mdx") || e.eq_ignore_ascii_case("mdl"))
+fn open_dropped(
+    mut drops: MessageReader<FileDragAndDrop>,
+    mut library: ResMut<Library>,
+    mut open: MessageWriter<OpenModel>,
+) {
+    for drop in drops.read() {
+        if let FileDragAndDrop::DroppedFile { path_buf, .. } = drop {
+            open_path(path_buf.clone(), &mut library, &mut open);
+        }
+    }
 }
 
-/// หาโมเดลทั้งหมดในโฟลเดอร์ รวมโฟลเดอร์ย่อย
-pub fn find_models(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut folders = vec![root.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        // โฟลเดอร์ที่ไม่มีสิทธิ์อ่านให้ข้ามไป
-        let Ok(entries) = fs::read_dir(&folder) else {
-            continue;
+fn open_model(
+    mut commands: Commands,
+    mut requests: MessageReader<OpenModel>,
+    assets: Res<AssetServer>,
+    mut images: ResMut<Assets<Image>>,
+    mut viewing: ResMut<Viewing>,
+    old: Query<Entity, With<Wc3ModelInstance>>,
+    mut camera: Single<&mut OrbitCamera>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+) {
+    let Some(OpenModel(path)) = requests.read().last() else {
+        return;
+    };
+    for entity in &old {
+        commands.entity(entity).despawn();
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    window.title = format!("Jupiter - {name}");
+    *viewing = Viewing {
+        path: Some(path.clone()),
+        ..default()
+    };
+    let summary = match model::load(path) {
+        Ok(summary) => summary,
+        Err(error) => {
+            viewing.error = Some(error.to_string());
+            return;
+        }
+    };
+
+    // 1 = team color, 2 = team glow (ของจริงอยู่ในไฟล์เกม เลยใช้สีแดงแทน)
+    let mut bindings = Wc3TextureBindings::default();
+    bindings.set_replaceable(1, images.add(solid_color([255, 3, 3, 255])));
+    bindings.set_replaceable(2, images.add(solid_color([60, 0, 0, 255])));
+    let folder = path.parent().unwrap_or(Path::new(""));
+    for texture in &summary.textures {
+        match model::find_texture(folder, &texture.path) {
+            Some(file) => {
+                let sampler = sampler(texture);
+                let image = assets
+                    .load_builder()
+                    .with_settings(move |settings: &mut ImageLoaderSettings| {
+                        settings.sampler = sampler.clone();
+                    })
+                    .load(file);
+                bindings.set_slot(Wc3TextureSlot::Bitmap(texture.index), image);
+            }
+            None => viewing.missing.push(texture.path.clone()),
+        }
+    }
+
+    let handle = assets.load(path.clone());
+    commands.spawn((Wc3ModelInstance::new(handle.clone()), bindings));
+    viewing.handle = Some(handle);
+
+    // จัดกล้องให้พอดีกับโมเดลใหม่ แต่คงมุมที่หมุนไว้
+    camera.target = summary.center;
+    camera.distance = summary.radius * 3.0;
+    camera.min_distance = summary.radius * 0.1;
+    viewing.summary = Some(summary);
+}
+
+fn check_load_error(assets: Res<AssetServer>, mut viewing: ResMut<Viewing>) {
+    if viewing.error.is_some() {
+        return;
+    }
+    let Some(handle) = &viewing.handle else {
+        return;
+    };
+    if let LoadState::Failed(error) = assets.load_state(handle) {
+        viewing.error = Some(error.to_string());
+    }
+}
+
+/// วิธีอ่านภาพเมื่อตำแหน่งเกินขอบ: วนซ้ำหรือยืดขอบ ตามที่โมเดลกำหนด
+fn sampler(texture: &TextureRef) -> ImageSampler {
+    let mode = |wrap| {
+        if wrap {
+            ImageAddressMode::Repeat
+        } else {
+            ImageAddressMode::ClampToEdge
+        }
+    };
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: mode(texture.wrap_width),
+        address_mode_v: mode(texture.wrap_height),
+        ..ImageSamplerDescriptor::linear()
+    })
+}
+
+fn solid_color(rgba: [u8; 4]) -> Image {
+    Image::new_fill(
+        Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
+}
+
+fn orbit_camera(
+    buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    scroll: Res<AccumulatedMouseScroll>,
+    area: Res<ViewArea>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&mut Transform, &mut OrbitCamera)>,
+    mut dragging: Local<bool>,
+) {
+    let (mut transform, mut orbit) = camera.into_inner();
+    let inside = window
+        .cursor_position()
+        .is_some_and(|cursor| area.0.contains(cursor));
+    // ต้องเริ่มลากจากพื้นที่ 3D เท่านั้น ลากบนรายชื่อกล้องจะไม่ขยับ
+    if buttons.any_just_pressed([MouseButton::Left, MouseButton::Right]) {
+        *dragging = inside;
+    }
+    let delta = motion.delta;
+    if *dragging && buttons.pressed(MouseButton::Left) {
+        orbit.yaw -= delta.x * 0.005;
+        orbit.pitch = (orbit.pitch + delta.y * 0.005).clamp(-FRAC_PI_2 + 0.01, FRAC_PI_2 - 0.01);
+    } else if *dragging && buttons.pressed(MouseButton::Right) {
+        let scale = orbit.distance * 0.0015;
+        orbit.target += transform.rotation * Vec3::new(-delta.x * scale, delta.y * scale, 0.0);
+    }
+    if inside {
+        let wheel = match scroll.unit {
+            MouseScrollUnit::Line => scroll.delta.y,
+            MouseScrollUnit::Pixel => scroll.delta.y / 100.0,
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => folders.push(path),
-                Ok(_) if is_model(&path) => found.push(path),
-                _ => {}
-            }
+        orbit.distance = (orbit.distance * (-wheel * 0.15).exp())
+            .clamp(orbit.min_distance, orbit.min_distance * 500.0);
+    }
+    let (sin_yaw, cos_yaw) = orbit.yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = orbit.pitch.sin_cos();
+    let offset = Vec3::new(sin_yaw * cos_pitch, -cos_yaw * cos_pitch, sin_pitch);
+    transform.translation = orbit.target + offset * orbit.distance;
+    transform.look_at(orbit.target, Vec3::Z);
+}
+
+/// เปลี่ยน animation (ใช้จากหน้าจอ)
+pub fn play(animations: &mut Query<&mut Wc3Animation>, index: usize) {
+    for mut animation in animations {
+        if index < animation.sequences().len() {
+            animation.play(index);
         }
     }
-    found.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
-    found
+}
+
+// ---------- จำโฟลเดอร์ล่าสุด ----------
+
+fn settings_file() -> Option<PathBuf> {
+    let base = env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("Jupiter").join("last_folder.txt"))
+}
+
+fn last_folder() -> Option<PathBuf> {
+    let folder = PathBuf::from(fs::read_to_string(settings_file()?).ok()?.trim());
+    folder.is_dir().then_some(folder)
+}
+
+fn save_last_folder(folder: &Path) {
+    let Some(file) = settings_file() else { return };
+    let saved = file
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|_| fs::write(&file, folder.to_string_lossy().as_bytes()));
+    if let Err(error) = saved {
+        warn!("cannot save last folder: {error}");
+    }
 }

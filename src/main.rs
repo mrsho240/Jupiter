@@ -4,6 +4,7 @@
 mod effects;
 mod export;
 mod game_files;
+mod icon;
 mod model;
 mod node_flags;
 mod playback;
@@ -232,6 +233,7 @@ fn main() {
         .add_message::<OpenModel>()
         .add_systems(Startup, (setup, thumbnails::setup))
         .add_systems(EguiPrimaryContextPass, ui::draw)
+        .add_systems(Update, icon::set)
         .add_systems(
             Update,
             (

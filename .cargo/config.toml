@@ -1,0 +1,3 @@
+# รวม Visual C++ runtime ไว้ใน .exe คนที่โหลดไปใช้จะได้ไม่ต้องติดตั้งเพิ่ม
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

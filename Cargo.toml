@@ -1,6 +1,6 @@
 [package]
 name = "Jupiter"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,10 @@ bevy-wc3 = "0.2.0"
 bevy_egui = "0.42.0"
 rfd = "0.18.0"
 wc3 = { version = "0.2.0", features = ["blp-decode", "mpq-decode"] }
+winit = { version = "0.30", default-features = false }
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[build-dependencies]
+winresource = "0.1.34"

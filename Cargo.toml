@@ -1,0 +1,7 @@
+[package]
+name = "Jupiter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wc3 = "0.2.0"

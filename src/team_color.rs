@@ -1,7 +1,7 @@
 //! สีทีมของผู้เล่น 12 คน
 
 use crate::game_files::GameFiles;
-use crate::{solid_color, to_image};
+use crate::textures::{solid_color, to_image};
 use bevy::prelude::*;
 use bevy_wc3::Wc3TextureBindings;
 

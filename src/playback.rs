@@ -1,12 +1,14 @@
 //! แถบเวลา: หยุด เลื่อนทีละเฟรม ปรับความเร็ว และคัดลอกค่าไปใช้ทำสกิล
 
 use crate::model::ModelSummary;
+use crate::thumbnails::ThumbnailModel;
+use crate::MainModel;
 use bevy::prelude::*;
 use bevy_egui::egui::{self, Key};
 use bevy_wc3::Wc3Animation;
 
 /// animation ของโมเดลหลัก ไม่รวมโมเดลย่อยที่ติดอยู่กับตัว
-pub type ModelAnimation<'w, 's> = Query<'w, 's, &'static mut Wc3Animation, Without<ChildOf>>;
+pub type ModelAnimation<'w, 's> = Query<'w, 's, &'static mut Wc3Animation, With<MainModel>>;
 
 /// หนึ่งเฟรมที่ 30 เฟรมต่อวินาที
 const STEP: f64 = 1.0 / 30.0;
@@ -27,10 +29,13 @@ impl Default for Playback {
     }
 }
 
-pub fn apply(playback: Res<Playback>, mut animations: Query<(&mut Wc3Animation, Has<ChildOf>)>) {
-    for (mut animation, is_child) in &mut animations {
+pub fn apply(
+    playback: Res<Playback>,
+    mut animations: Query<(&mut Wc3Animation, Has<MainModel>), Without<ThumbnailModel>>,
+) {
+    for (mut animation, is_main) in &mut animations {
         animation.speed = playback.speed;
-        if is_child {
+        if !is_main {
             continue;
         }
         // ท่าที่เล่นครั้งเดียว ให้ค้างท่าจบครึ่งวินาทีแล้วเริ่มใหม่

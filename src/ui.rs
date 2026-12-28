@@ -1,7 +1,10 @@
 //! ปุ่ม รายชื่อโมเดล และรายชื่อ animation
 
 use crate::playback::{self, ModelAnimation, Playback};
+use crate::effects::{game_name, Effects};
+use crate::tags::Tags;
 use crate::team_color::{Team, TEAMS};
+use crate::thumbnails::Thumbnails;
 use crate::{Library, OpenModel, OrbitCamera, Pick, ViewArea, Viewing};
 use bevy::camera::Viewport;
 use bevy::prelude::*;
@@ -12,10 +15,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const SEARCH_BOX: &str = "search box";
+const TAG_BOX: &str = "tag box";
+const ORANGE: egui::Color32 = egui::Color32::from_rgb(255, 180, 80);
+const GOLD: egui::Color32 = egui::Color32::from_rgb(255, 205, 60);
 
-/// กำลังพิมพ์ในช่องค้นหาอยู่ไหม (ถ้าใช่ ปุ่มลูกศรต้องไม่ไปเปลี่ยนโมเดล)
+fn is_text_box(id: egui::Id) -> bool {
+    id == egui::Id::new(SEARCH_BOX) || id == egui::Id::new(TAG_BOX)
+}
+
+/// กำลังพิมพ์อยู่ไหม (ถ้าใช่ ปุ่มลูกศรต้องไม่ไปเปลี่ยนโมเดล)
 fn is_typing(ui: &egui::Ui) -> bool {
-    ui.memory(|memory| memory.has_focus(egui::Id::new(SEARCH_BOX)))
+    ui.memory(|memory| memory.focused().is_some_and(is_text_box))
 }
 
 pub fn draw(
@@ -26,6 +36,9 @@ pub fn draw(
     mut animation: ModelAnimation,
     mut playback: ResMut<Playback>,
     mut team: ResMut<Team>,
+    mut tags: ResMut<Tags>,
+    mut effects: ResMut<Effects>,
+    mut thumbnails: ResMut<Thumbnails>,
     mut area: ResMut<ViewArea>,
     mut camera: Single<&mut Camera, With<OrbitCamera>>,
     window: Single<&Window, With<PrimaryWindow>>,
@@ -39,7 +52,7 @@ pub fn draw(
     // ปุ่มที่เพิ่งกดไม่ต้องจำไว้ ไม่งั้น Space กับลูกศรจะไปกดปุ่มนั้นซ้ำ
     ctx.memory_mut(|memory| {
         if let Some(focused) = memory.focused()
-            && focused != egui::Id::new(SEARCH_BOX)
+            && !is_text_box(focused)
         {
             memory.surrender_focus(focused);
         }
@@ -66,15 +79,24 @@ pub fn draw(
         });
     }
     egui::Panel::left("models")
-        .default_size(270.0)
+        .default_size(290.0)
         .show(&mut root, |ui| {
-            model_list(ui, &mut library, &viewing, &mut open)
+            let list = &mut List {
+                library: &mut library,
+                viewing: &viewing,
+                tags: &mut tags,
+                effects: &mut effects,
+                thumbnails: &mut thumbnails,
+            };
+            model_list(ui, list, &mut open)
         });
     if viewing.summary.is_some() {
         egui::Panel::right("animations")
             .default_size(230.0)
             .show(&mut root, |ui| {
                 model_tools(ui, &viewing, &mut library, &mut team);
+                model_tags(ui, &viewing, &mut tags);
+                attached_effects(ui, &viewing, &mut effects);
                 model_info(ui, &viewing, library.game.is_some(), &mut animation)
             });
     }
@@ -117,12 +139,23 @@ pub fn draw(
     Ok(())
 }
 
-fn model_list(
-    ui: &mut egui::Ui,
-    library: &mut Library,
-    viewing: &Viewing,
-    open: &mut MessageWriter<OpenModel>,
-) {
+/// สิ่งที่แผงรายชื่อต้องใช้
+struct List<'a> {
+    library: &'a mut Library,
+    viewing: &'a Viewing,
+    tags: &'a mut Tags,
+    effects: &'a mut Effects,
+    thumbnails: &'a mut Thumbnails,
+}
+
+fn model_list(ui: &mut egui::Ui, list: &mut List, open: &mut MessageWriter<OpenModel>) {
+    let List {
+        library,
+        viewing,
+        tags,
+        effects,
+        thumbnails,
+    } = list;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let button = egui::Button::new(RichText::new("Open folder").size(16.0));
@@ -151,7 +184,7 @@ fn model_list(
         }
     });
     if let Some(error) = &library.game_error {
-        ui.colored_label(egui::Color32::from_rgb(255, 180, 80), error);
+        ui.colored_label(ORANGE, error);
     }
     let Some(folder) = library.folder.clone() else {
         return;
@@ -170,6 +203,23 @@ fn model_list(
         );
     });
 
+    ui.horizontal_wrapped(|ui| {
+        let star = RichText::new("★").color(GOLD);
+        if ui
+            .selectable_label(tags.only_favorites, star)
+            .on_hover_text("Show favorites only")
+            .clicked()
+        {
+            tags.only_favorites = !tags.only_favorites;
+        }
+        for tag in tags.all() {
+            let selected = tags.filter.as_ref() == Some(&tag);
+            if ui.selectable_label(selected, &tag).clicked() {
+                tags.filter = (!selected).then_some(tag);
+            }
+        }
+    });
+
     // พิมพ์หลายคำได้ เช่น "pgr attack" จะหาอันที่มีครบทุกคำ
     let search = library.search.to_lowercase();
     let words: Vec<&str> = search.split_whitespace().collect();
@@ -180,16 +230,35 @@ fn model_list(
             let relative = path.strip_prefix(&folder).unwrap_or(path);
             (path, relative.to_string_lossy().into_owned())
         })
-        .filter(|(_, name)| {
-            let name = name.to_lowercase();
+        .filter(|(path, _)| tags.shows(path))
+        .filter(|(path, name)| {
+            // ค้นจากแท็กได้ด้วย
+            let mut name = name.to_lowercase();
+            for tag in tags.get(path).into_iter().flat_map(|entry| &entry.tags) {
+                name.push(' ');
+                name.push_str(&tag.to_lowercase());
+            }
             words.iter().all(|word| name.contains(word))
         })
         .collect();
 
-    if library.scanning {
-        ui.label("Searching...");
-    } else {
-        ui.label(format!("{} of {} models", shown.len(), library.models.len()));
+    ui.horizontal(|ui| {
+        if library.scanning {
+            ui.label("Searching...");
+        } else {
+            ui.label(format!("{} of {} models", shown.len(), library.models.len()));
+        }
+        if ui.checkbox(&mut thumbnails.enabled, "Pictures").changed() {
+            thumbnails.save_switch();
+        }
+    });
+    if effects.picking {
+        ui.horizontal(|ui| {
+            ui.colored_label(ORANGE, "Click an effect to attach");
+            if ui.button("Cancel").clicked() {
+                effects.picking = false;
+            }
+        });
     }
     ui.separator();
 
@@ -211,7 +280,12 @@ fn model_list(
         }
     }
 
-    let row_height = ui.spacing().interact_size.y;
+    let picture = 48.0;
+    let row_height = if thumbnails.enabled {
+        picture + 4.0
+    } else {
+        ui.spacing().interact_size.y
+    };
     let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
     if let Some(index) = go_to {
         open.write(OpenModel(shown[index].0.clone()));
@@ -221,20 +295,163 @@ fn model_list(
         scroll = scroll.vertical_scroll_offset(offset.max(0.0));
     }
     // วาดเฉพาะแถวที่มองเห็น มีเป็นหมื่นโมเดลก็ไม่ช้า
+    let points = viewing
+        .summary
+        .as_ref()
+        .map_or(&[][..], |summary| &summary.attachments);
+    let mut toggled = None;
     scroll.show_rows(ui, row_height, shown.len(), |ui, rows| {
         for index in rows {
             let (path, relative) = &shown[index];
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let button = egui::Button::selectable(selected == Some(index), name)
-                .truncate()
-                .min_size(egui::vec2(ui.available_width(), row_height));
-            let response = ui.add(button).on_hover_text(relative);
-            if response.clicked() {
-                response.surrender_focus(); // ให้ปุ่มลูกศรใช้เปลี่ยนโมเดลได้ต่อ
-                open.write(OpenModel((*path).clone()));
+            let size = egui::vec2(ui.available_width(), row_height);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                let favorite = tags.is_favorite(path);
+                let star = if favorite {
+                    RichText::new("★").color(GOLD)
+                } else {
+                    RichText::new("☆").weak()
+                };
+                if ui.add(egui::Button::new(star).frame(false)).clicked() {
+                    toggled = Some((*path).clone());
+                }
+                if thumbnails.enabled {
+                    thumbnails.wanted.push((*path).clone());
+                    let size = egui::Vec2::splat(picture);
+                    if let Some(id) = thumbnails.get(path) {
+                        ui.image((id, size));
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
+                        if thumbnails.failed(path) {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "?",
+                                egui::FontId::proportional(20.0),
+                                ui.visuals().weak_text_color(),
+                            );
+                        }
+                    }
+                }
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let button = egui::Button::selectable(selected == Some(index), name)
+                    .right_text("") // ดันชื่อไปชิดซ้าย
+                    .truncate()
+                    .min_size(egui::vec2(ui.available_width(), row_height));
+                let response = ui.add(button).on_hover_text(relative);
+                if response.clicked() {
+                    response.surrender_focus(); // ให้ปุ่มลูกศรใช้เปลี่ยนโมเดลได้ต่อ
+                    if effects.picking {
+                        effects.add((*path).clone(), points);
+                    } else {
+                        open.write(OpenModel((*path).clone()));
+                    }
+                }
+            });
+        }
+    });
+    if let Some(path) = toggled {
+        tags.toggle_favorite(&path);
+    }
+}
+
+/// แท็กของโมเดลที่ดูอยู่
+fn model_tags(ui: &mut egui::Ui, viewing: &Viewing, tags: &mut Tags) {
+    let Some(path) = &viewing.path else { return };
+    let current: Vec<String> = tags
+        .get(path)
+        .map(|entry| entry.tags.iter().cloned().collect())
+        .unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        for tag in current {
+            if ui
+                .button(format!("{tag}  ×"))
+                .on_hover_text("Remove this tag")
+                .clicked()
+            {
+                tags.remove_tag(path, &tag);
             }
         }
     });
+    ui.horizontal(|ui| {
+        let add = egui::Button::new("Add tag");
+        let clicked = ui.add_enabled(!tags.typing.trim().is_empty(), add).clicked();
+        let text = ui.add(
+            egui::TextEdit::singleline(&mut tags.typing)
+                .id(egui::Id::new(TAG_BOX))
+                .hint_text("Boss, team 1...")
+                .desired_width(f32::INFINITY),
+        );
+        let entered = text.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+        if clicked || entered {
+            tags.add_typed(path);
+        }
+    });
+}
+
+/// เอฟเฟกต์ที่ลองติดกับตัวละคร
+fn attached_effects(ui: &mut egui::Ui, viewing: &Viewing, effects: &mut Effects) {
+    let Some(summary) = &viewing.summary else {
+        return;
+    };
+    let hint = "Then click an effect in the list on the left";
+    if ui
+        .selectable_label(effects.picking, "Attach an effect")
+        .on_hover_text(hint)
+        .clicked()
+    {
+        effects.picking = !effects.picking;
+    }
+    let mut remove = None;
+    let mut move_to = None;
+    for (index, effect) in effects.items.iter().enumerate() {
+        let name = effect.path.file_name().unwrap_or_default().to_string_lossy();
+        let label = |point: &Option<String>| match point {
+            Some(point) => game_name(point),
+            None => "ground".to_string(),
+        };
+        ui.push_id(index, |ui| {
+            ui.add(egui::Label::new(name.as_ref()).truncate());
+            if let Some(error) = &effect.error {
+                ui.colored_label(ORANGE, error);
+            }
+            ui.horizontal(|ui| {
+                let mut point = effect.point.clone();
+                egui::ComboBox::from_id_salt("point")
+                    .width(95.0)
+                    .selected_text(label(&point))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut point, None, "ground");
+                        for name in &summary.attachments {
+                            let value = Some(name.clone());
+                            ui.selectable_value(&mut point, value, game_name(name));
+                        }
+                    });
+                if point != effect.point {
+                    move_to = Some((index, point));
+                }
+                let target = match &effect.point {
+                    Some(point) => game_name(point),
+                    None => "origin".to_string(),
+                };
+                let code = format!(
+                    "call AddSpecialEffectTarget(\"war3mapImported\\\\{name}\", udg_unit, \"{target}\")"
+                );
+                if ui.button("JASS").on_hover_text(&code).clicked() {
+                    ui.ctx().copy_text(code);
+                }
+                if ui.button("×").on_hover_text("Remove").clicked() {
+                    remove = Some(index);
+                }
+            });
+        });
+    }
+    if let Some((index, point)) = move_to {
+        effects.move_to(index, point);
+    } else if let Some(index) = remove {
+        effects.remove(index);
+    }
 }
 
 /// สีทีม ผลตรวจ และปุ่มเตรียมไฟล์ import
@@ -270,12 +487,11 @@ fn model_tools(ui: &mut egui::Ui, viewing: &Viewing, library: &mut Library, team
         ui.label(RichText::new("No team color in this model").weak());
     }
 
-    let orange = egui::Color32::from_rgb(255, 180, 80);
     if viewing.problems.is_empty() && viewing.missing.is_empty() {
         ui.colored_label(egui::Color32::from_rgb(120, 200, 120), "No problems found");
     }
     for problem in &viewing.problems {
-        ui.add(egui::Label::new(RichText::new(format!("- {problem}")).color(orange)).wrap());
+        ui.add(egui::Label::new(RichText::new(format!("- {problem}")).color(ORANGE)).wrap());
     }
 
     let button = egui::Button::new("Prepare for import");
@@ -294,7 +510,7 @@ fn model_tools(ui: &mut egui::Ui, viewing: &Viewing, library: &mut Library, team
                 report.bytes as f64 / 1_000_000.0
             ));
             if !report.notes.is_empty() {
-                ui.colored_label(orange, format!("{} notes in READ ME FIRST.txt", report.notes.len()))
+                ui.colored_label(ORANGE, format!("{} notes in READ ME FIRST.txt", report.notes.len()))
                     .on_hover_text(report.notes.join("\n"));
             }
             if ui.button("Show files").clicked() {
@@ -302,7 +518,7 @@ fn model_tools(ui: &mut egui::Ui, viewing: &Viewing, library: &mut Library, team
             }
         }
         Some(Err(error)) => {
-            ui.add(egui::Label::new(RichText::new(error).color(orange)).wrap());
+            ui.add(egui::Label::new(RichText::new(error).color(ORANGE)).wrap());
         }
         None => {}
     }

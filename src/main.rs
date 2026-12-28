@@ -1,31 +1,33 @@
 // ตอน build --release จะไม่มีหน้าต่างดำโผล่มาด้วย
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod effects;
 mod export;
 mod game_files;
 mod model;
 mod node_flags;
 mod playback;
+mod tags;
 mod team_color;
+mod textures;
+mod thumbnails;
 mod ui;
 
-use bevy::asset::{LoadState, RenderAssetUsages, UnapprovedPathMode};
+use bevy::app::HierarchyPropagatePlugin;
+use bevy::asset::{LoadState, UnapprovedPathMode};
 use bevy::camera::visibility::RenderLayers;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::image::{
-    ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor,
-};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::{FileDragAndDrop, PrimaryWindow};
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 use bevy_wc3::{
     Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
-    Wc3TextureSlot,
 };
-use game_files::{GameFiles, Pixels};
-use model::{ModelSummary, TextureRef};
+use effects::Effects;
+use game_files::GameFiles;
+use model::ModelSummary;
+use tags::Tags;
 use team_color::Team;
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
@@ -127,6 +129,10 @@ pub struct Viewing {
     handle: Option<Handle<Wc3ModelAsset>>,
 }
 
+/// โมเดลที่กำลังดู ไม่ใช่เอฟเฟกต์ที่ติดอยู่หรือโมเดลที่กำลังถ่ายรูป
+#[derive(Component)]
+pub struct MainModel;
+
 /// พื้นที่ตรงกลางที่ใช้แสดง 3D (หน่วยเดียวกับตำแหน่งเมาส์)
 #[derive(Resource, Default)]
 pub struct ViewArea(pub Rect);
@@ -180,8 +186,12 @@ fn main() {
         .init_resource::<ViewArea>()
         .init_resource::<playback::Playback>()
         .init_resource::<Team>()
+        .init_resource::<Effects>()
+        .insert_resource(Tags::load())
+        // ลูกทุกตัวของโมเดลที่ถ่ายรูปต้องอยู่ชั้นภาพเดียวกัน
+        .add_plugins(HierarchyPropagatePlugin::<RenderLayers>::new(Update))
         .add_message::<OpenModel>()
-        .add_systems(Startup, setup)
+        .add_systems(Startup, (setup, thumbnails::setup))
         .add_systems(EguiPrimaryContextPass, ui::draw)
         .add_systems(
             Update,
@@ -190,7 +200,11 @@ fn main() {
                 open_dropped,
                 open_model,
                 check_load_error,
+                effects::sync,
                 playback::apply,
+                effects::follow_character,
+                thumbnails::start,
+                thumbnails::work,
                 change_team.run_if(resource_changed::<Team>),
                 orbit_camera,
             )
@@ -211,6 +225,7 @@ fn setup(
             illuminance: 5_000.0,
             ..default()
         },
+        RenderLayers::from_layers(&[0, thumbnails::LAYER]),
         Transform::from_xyz(1.0, -1.0, 2.0).looking_at(Vec3::ZERO, Vec3::Z),
     ));
     // กล้อง 3D วาดเฉพาะพื้นที่ตรงกลาง
@@ -330,7 +345,8 @@ fn open_model(
     mut viewing: ResMut<Viewing>,
     library: Res<Library>,
     team: Res<Team>,
-    old: Query<Entity, With<Wc3ModelInstance>>,
+    mut effects: ResMut<Effects>,
+    old: Query<Entity, With<MainModel>>,
     mut camera: Single<&mut OrbitCamera>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
 ) {
@@ -340,6 +356,7 @@ fn open_model(
     for entity in &old {
         commands.entity(entity).despawn();
     }
+    effects.clear();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     window.title = format!("Jupiter - {name}");
     *viewing = Viewing {
@@ -354,41 +371,22 @@ fn open_model(
         }
     };
 
-    let game_texture = |name: &str| library.game.as_ref()?.texture(name);
-
-    let mut bindings = Wc3TextureBindings::default();
-    team_color::bind(&mut bindings, *team, library.game.as_ref(), &mut images);
     let folder = path.parent().unwrap_or(Path::new(""));
-    for texture in &summary.textures {
-        let sampler = sampler(texture);
-        let slot = Wc3TextureSlot::Bitmap(texture.index);
-        match model::find_texture(folder, &texture.path) {
-            Some(file) => {
-                let image = assets
-                    .load_builder()
-                    .with_settings(move |settings: &mut ImageLoaderSettings| {
-                        settings.sampler = sampler.clone();
-                    })
-                    .load(file);
-                bindings.set_slot(slot, image);
-            }
-            None => {
-                let mut image = match game_texture(&texture.path) {
-                    Some(pixels) => to_image(pixels),
-                    None => {
-                        viewing.missing.push(texture.path.clone());
-                        // เอฟเฟกต์ที่หาภาพไม่เจอให้มองไม่เห็น ดีกว่าเป็นแผ่นขาวบัง
-                        solid_color(if texture.solid { [255; 4] } else { [0; 4] })
-                    }
-                };
-                image.sampler = sampler;
-                bindings.set_slot(slot, images.add(image));
-            }
-        }
-    }
-
+    let bound = textures::bind(
+        path,
+        &summary,
+        *team,
+        library.game.as_ref(),
+        &assets,
+        &mut images,
+    );
+    viewing.missing = bound.missing;
     let handle = assets.load(path.clone());
-    commands.spawn((Wc3ModelInstance::new(handle.clone()), bindings));
+    commands.spawn((
+        Wc3ModelInstance::new(handle.clone()),
+        bound.bindings,
+        MainModel,
+    ));
     viewing.handle = Some(handle);
 
     // จัดกล้องให้พอดีกับโมเดลใหม่ แต่คงมุมที่หมุนไว้
@@ -420,44 +418,6 @@ fn check_load_error(assets: Res<AssetServer>, mut viewing: ResMut<Viewing>) {
     if let LoadState::Failed(error) = assets.load_state(handle) {
         viewing.error = Some(error.to_string());
     }
-}
-
-/// วิธีอ่านภาพเมื่อตำแหน่งเกินขอบ: วนซ้ำหรือยืดขอบ ตามที่โมเดลกำหนด
-fn sampler(texture: &TextureRef) -> ImageSampler {
-    let mode = |wrap| {
-        if wrap {
-            ImageAddressMode::Repeat
-        } else {
-            ImageAddressMode::ClampToEdge
-        }
-    };
-    ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: mode(texture.wrap_width),
-        address_mode_v: mode(texture.wrap_height),
-        ..ImageSamplerDescriptor::linear()
-    })
-}
-
-fn solid_color(rgba: [u8; 4]) -> Image {
-    to_image(Pixels {
-        width: 1,
-        height: 1,
-        rgba: rgba.to_vec(),
-    })
-}
-
-fn to_image(pixels: Pixels) -> Image {
-    Image::new(
-        Extent3d {
-            width: pixels.width,
-            height: pixels.height,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        pixels.rgba,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    )
 }
 
 fn orbit_camera(
@@ -505,7 +465,7 @@ fn orbit_camera(
 const MODEL_FOLDER: &str = "last_folder.txt";
 const GAME_FOLDER: &str = "game_folder.txt";
 
-fn settings_file(name: &str) -> Option<PathBuf> {
+pub fn settings_file(name: &str) -> Option<PathBuf> {
     let base = env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;

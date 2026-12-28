@@ -89,6 +89,11 @@ pub fn prepare(
                 ));
             }
         }
+        for other in &summary.other_models {
+            report.note(format!(
+                "Uses another model: {other} (import it at that path too, unless it comes with the game)"
+            ));
+        }
         let (name, _) = names.assign(path);
         fs::write(folder.join(&name), &bytes).map_err(fail)?;
         report.files += 1;

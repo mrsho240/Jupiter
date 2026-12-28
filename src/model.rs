@@ -19,6 +19,10 @@ pub struct ModelSummary {
     /// เรียงตามในไฟล์ ลำดับจึงตรงกับที่ SetUnitAnimationByIndex ใช้
     pub animations: Vec<AnimationInfo>,
     pub textures: Vec<TextureRef>,
+    /// จุดที่ติดเอฟเฟกต์ได้ เช่น "Hand Right Ref"
+    pub attachments: Vec<String>,
+    /// ไฟล์โมเดลอื่นที่โมเดลนี้เรียกใช้
+    pub other_models: Vec<String>,
 }
 
 pub struct AnimationInfo {
@@ -90,6 +94,23 @@ fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
                 seconds: f64::from(s.interval[1].saturating_sub(s.interval[0])) / 1000.0,
                 looping: !s.flags.non_looping(),
             })
+            .collect(),
+        attachments: model
+            .attachments()
+            .iter()
+            .map(|a| a.node.name.text().to_string())
+            .collect(),
+        other_models: model
+            .attachments()
+            .iter()
+            .map(|a| a.path.text().to_string())
+            .chain(
+                model
+                    .particle_emitters()
+                    .iter()
+                    .map(|e| e.path.text().to_string()),
+            )
+            .filter(|path| !path.is_empty())
             .collect(),
         textures: model
             .textures()

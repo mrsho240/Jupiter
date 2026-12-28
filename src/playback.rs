@@ -107,6 +107,9 @@ fn step(animation: &mut Wc3Animation, info: &AnimationInfo, amount: f64) {
     animation.seek(time.clamp(0.0, last_moment(info.seconds)) * 1000.0);
 }
 
+const SPEEDS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0];
+
+/// แถบเล่น: เส้นเวลาอยู่บน ด้านล่างแบ่งซ้าย (ชื่อท่า) กลาง (ปุ่มเล่น) ขวา (ตัวเลือก)
 pub fn controls(
     ui: &mut egui::Ui,
     summary: &ModelSummary,
@@ -118,80 +121,17 @@ pub fn controls(
         ui.weak("Loading...");
         return;
     };
-    if count == 0 {
+    let index = animation.sequence();
+    let Some(info) = summary.animations.get(index) else {
         ui.weak("This model has no animations");
         return;
-    }
-    let title = |index: usize| {
-        let info = &summary.animations[index];
-        format!("[{index}] {}   {:.2} s", info.name, info.seconds)
     };
-    let mut chosen = animation.sequence().min(count - 1);
-    let before = chosen;
-    egui::ComboBox::from_id_salt("animation")
-        .width(ui.available_width())
-        .height(320.0)
-        .selected_text(title(chosen))
-        .show_ui(ui, |ui| {
-            for index in 0..count {
-                ui.selectable_value(&mut chosen, index, title(index));
-            }
-        });
-    if chosen != before {
-        animation.play(chosen);
-    }
-
-    let index = animation.sequence();
-    let info = &summary.animations[index];
     let length = info.seconds;
-    let elapsed = animation.elapsed_ms() / 1000.0;
-    let mut time = position(info, elapsed);
+    let mut time = position(info, animation.elapsed_ms() / 1000.0);
 
     ui.horizontal(|ui| {
-        if ui.button("Prev").clicked() {
-            animation.play((index + count - 1) % count);
-        }
-        let label = if animation.playing { "Pause" } else { "Play" };
-        let button = egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
-            .fill(crate::ui::ACCENT)
-            .min_size(egui::vec2(58.0, 0.0));
-        if ui.add(button).clicked() {
-            toggle(&mut animation, info);
-        }
-        if ui.button("Next").clicked() {
-            animation.play((index + 1) % count);
-        }
-        ui.separator();
-        if ui.button("<").on_hover_text("Back one frame ( , )").clicked() {
-            step(&mut animation, info, -STEP);
-        }
-        if ui.button(">").on_hover_text("Forward one frame ( . )").clicked() {
-            step(&mut animation, info, STEP);
-        }
-        ui.separator();
-        ui.weak("Copy");
-        if ui
-            .button("Index")
-            .on_hover_text(format!("{index}, for SetUnitAnimationByIndex"))
-            .clicked()
-        {
-            ui.ctx().copy_text(index.to_string());
-        }
-        if ui
-            .button("Time")
-            .on_hover_text(format!("{time:.2} seconds, for a wait or timer"))
-            .clicked()
-        {
-            ui.ctx().copy_text(format!("{time:.2}"));
-        }
-        let code = format!("call SetUnitAnimationByIndex(udg_unit, {index})");
-        if ui.button("JASS").on_hover_text(&code).clicked() {
-            ui.ctx().copy_text(code);
-        }
-    });
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(60.0);
+        ui.add_sized([52.0, 18.0], egui::Label::new(format!("{time:.2} s")));
+        ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(60.0);
         let slider = ui.add_enabled(
             length > 0.0,
             egui::Slider::new(&mut time, 0.0..=last_moment(length).max(0.001)).show_value(false),
@@ -200,21 +140,70 @@ pub fn controls(
             animation.playing = false;
             animation.seek(time * 1000.0);
         }
-        ui.label(format!("{:.0} / {:.0} ms", time * 1000.0, length * 1000.0));
+        ui.weak(format!("{length:.2} s"));
     });
-    ui.horizontal(|ui| {
-        ui.weak("Speed");
-        ui.spacing_mut().slider_width = (ui.available_width() - 200.0).max(60.0);
-        ui.add(
-            egui::Slider::new(&mut playback.speed, 0.1..=3.0)
-                .logarithmic(true)
-                .fixed_decimals(2)
-                .suffix("x"),
-        );
-        if ui.button("1x").on_hover_text("Normal speed").clicked() {
-            playback.speed = 1.0;
-        }
-        ui.checkbox(&mut playback.repeat, "Loop");
+
+    ui.columns(3, |columns| {
+        columns[0].horizontal_centered(|ui| {
+            ui.weak(index.to_string());
+            ui.add(egui::Label::new(egui::RichText::new(&info.name).strong()).truncate());
+        });
+        columns[1].horizontal_centered(|ui| {
+            const SMALL: egui::Vec2 = egui::vec2(34.0, 30.0);
+            const BIG: egui::Vec2 = egui::vec2(64.0, 30.0);
+            let gap = ui.spacing().item_spacing.x;
+            let total = SMALL.x * 4.0 + BIG.x + gap * 4.0;
+            ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
+            let small = |ui: &mut egui::Ui, icon: &str, hint: &str| {
+                ui.add(egui::Button::new(icon).min_size(SMALL))
+                    .on_hover_text(hint)
+                    .clicked()
+            };
+            if small(ui, "⏮", "Previous animation (Up)") {
+                animation.play((index + count - 1) % count);
+            }
+            if small(ui, "−1", "Back one frame ( , )") {
+                step(&mut animation, info, -STEP);
+            }
+            let icon = if animation.playing { "⏸" } else { "▶" };
+            let play = egui::Button::new(egui::RichText::new(icon).color(crate::ui::ON_ACCENT))
+                .fill(crate::ui::ACCENT)
+                .min_size(BIG);
+            if ui.add(play).on_hover_text("Play or pause (Space)").clicked() {
+                toggle(&mut animation, info);
+            }
+            if small(ui, "+1", "Forward one frame ( . )") {
+                step(&mut animation, info, STEP);
+            }
+            if small(ui, "⏭", "Next animation (Down)") {
+                animation.play((index + 1) % count);
+            }
+        });
+        let right = egui::Layout::right_to_left(egui::Align::Center);
+        columns[2].with_layout(right, |ui| {
+            ui.menu_button("Copy", |ui| {
+                let code = format!("call SetUnitAnimationByIndex(udg_unit, {index})");
+                for (label, text) in [
+                    (format!("Index: {index}"), index.to_string()),
+                    (format!("Time: {time:.2}"), format!("{time:.2}")),
+                    ("JASS to play this animation".into(), code),
+                ] {
+                    if ui.button(label).clicked() {
+                        ui.ctx().copy_text(text);
+                        ui.close();
+                    }
+                }
+            });
+            egui::ComboBox::from_id_salt("speed")
+                .width(64.0)
+                .selected_text(format!("{}x", playback.speed))
+                .show_ui(ui, |ui| {
+                    for speed in SPEEDS {
+                        ui.selectable_value(&mut playback.speed, speed, format!("{speed}x"));
+                    }
+                });
+            ui.checkbox(&mut playback.repeat, "Loop");
+        });
     });
 }
 

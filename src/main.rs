@@ -19,7 +19,7 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
-use bevy::window::{FileDragAndDrop, PrimaryWindow};
+use bevy::window::{FileDragAndDrop, PrimaryWindow, WindowResizeConstraints};
 use bevy_egui::{
     EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, EguiUserTextures, PrimaryEguiContext,
 };
@@ -150,6 +150,8 @@ pub struct ViewArea {
     /// มีเมนูเปิดทับอยู่ อย่าเพิ่งหมุนกล้อง
     pub blocked: bool,
     pub floor: bool,
+    /// สีพื้นหลังหลังโมเดล
+    pub background: [u8; 3],
     /// ขอให้จัดกล้องให้พอดีโมเดล
     pub fit: bool,
 }
@@ -160,6 +162,7 @@ impl Default for ViewArea {
             rect: Rect::default(),
             blocked: false,
             floor: true,
+            background: load_background(),
             fit: false,
         }
     }
@@ -191,6 +194,11 @@ fn main() {
                     primary_window: Some(Window {
                         title: "Jupiter".into(),
                         resolution: (1440, 860).into(),
+                        resize_constraints: WindowResizeConstraints {
+                            min_width: 960.0,
+                            min_height: 600.0,
+                            ..default()
+                        },
                         ..default()
                     }),
                     ..default()
@@ -239,6 +247,7 @@ fn main() {
                 change_team.run_if(resource_changed::<Team>),
                 orbit_camera,
                 draw_floor,
+                apply_background,
             )
                 .chain(),
         )
@@ -458,6 +467,28 @@ fn check_load_error(assets: Res<AssetServer>, mut viewing: ResMut<Viewing>) {
     }
 }
 
+/// ใช้สีพื้นหลังที่เลือก และจำไว้เมื่อเลือกเสร็จ
+fn apply_background(
+    area: Res<ViewArea>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut clear: ResMut<ClearColor>,
+    mut saved: Local<Option<[u8; 3]>>,
+) {
+    let [r, g, b] = area.background;
+    clear.0 = Color::srgb_u8(r, g, b);
+    let last = *saved.get_or_insert(area.background);
+    // รอปล่อยเมาส์ก่อน จะได้ไม่เขียนไฟล์ทุกเฟรมตอนลากเลือกสี
+    if last != area.background && !buttons.pressed(MouseButton::Left) {
+        *saved = Some(area.background);
+        save_text(BACKGROUND, &format!("{r} {g} {b}"));
+    }
+}
+
+/// พื้นหลังสว่างไหม ถ้าใช่ เส้นและตัวหนังสือที่ทับอยู่ต้องเป็นสีเข้ม
+pub fn is_light([r, g, b]: [u8; 3]) -> bool {
+    0.3 * f32::from(r) + 0.59 * f32::from(g) + 0.11 * f32::from(b) > 140.0
+}
+
 /// ตารางพื้นใต้โมเดล ขนาดช่องปรับตามขนาดโมเดล
 fn draw_floor(area: Res<ViewArea>, viewing: Res<Viewing>, mut gizmos: Gizmos) {
     let Some(summary) = &viewing.summary else {
@@ -472,11 +503,12 @@ fn draw_floor(area: Res<ViewArea>, viewing: Res<Viewing>, mut gizmos: Gizmos) {
     let edge = HALF as f32 * cell;
     for i in -HALF..=HALF {
         let at = i as f32 * cell;
-        let color = if i == 0 {
-            Color::srgba(0.55, 0.65, 0.85, 0.55)
+        let line = if is_light(area.background) {
+            Color::srgb(0.2, 0.15, 0.1)
         } else {
-            Color::srgba(0.55, 0.65, 0.85, 0.2)
+            Color::srgb(0.95, 0.78, 0.55)
         };
+        let color = line.with_alpha(if i == 0 { 0.5 } else { 0.17 });
         gizmos.line(Vec3::new(at, -edge, 0.0), Vec3::new(at, edge, 0.0), color);
         gizmos.line(Vec3::new(-edge, at, 0.0), Vec3::new(edge, at, 0.0), color);
     }
@@ -539,6 +571,30 @@ fn orbit_camera(
 pub const MODEL_FOLDER: &str = "last_folder.txt";
 const GAME_FOLDER: &str = "game_folder.txt";
 const RECENT_FOLDERS: &str = "recent_folders.txt";
+const BACKGROUND: &str = "background.txt";
+pub const DEFAULT_BACKGROUND: [u8; 3] = [24, 19, 16];
+
+fn load_background() -> [u8; 3] {
+    let read = || {
+        let text = fs::read_to_string(settings_file(BACKGROUND)?).ok()?;
+        let parts: Vec<u8> = text.split_whitespace().flat_map(str::parse).collect();
+        parts.try_into().ok()
+    };
+    read().unwrap_or(DEFAULT_BACKGROUND)
+}
+
+fn save_text(name: &str, text: &str) {
+    let Some(file) = settings_file(name) else {
+        return;
+    };
+    let saved = file
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|_| fs::write(&file, text));
+    if let Err(error) = saved {
+        warn!("cannot save {name}: {error}");
+    }
+}
 
 fn load_recent() -> Vec<PathBuf> {
     settings_file(RECENT_FOLDERS)
@@ -548,17 +604,8 @@ fn load_recent() -> Vec<PathBuf> {
 }
 
 fn save_recent(folders: &[PathBuf]) {
-    let Some(file) = settings_file(RECENT_FOLDERS) else {
-        return;
-    };
     let lines: Vec<_> = folders.iter().map(|f| f.to_string_lossy()).collect();
-    let saved = file
-        .parent()
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|_| fs::write(&file, lines.join("\n")));
-    if let Err(error) = saved {
-        warn!("cannot save recent folders: {error}");
-    }
+    save_text(RECENT_FOLDERS, &lines.join("\n"));
 }
 
 pub fn settings_file(name: &str) -> Option<PathBuf> {
@@ -574,14 +621,5 @@ fn load_folder(name: &str) -> Option<PathBuf> {
 }
 
 pub fn save_folder(name: &str, folder: &Path) {
-    let Some(file) = settings_file(name) else {
-        return;
-    };
-    let saved = file
-        .parent()
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(|_| fs::write(&file, folder.to_string_lossy().as_bytes()));
-    if let Err(error) = saved {
-        warn!("cannot save folder: {error}");
-    }
+    save_text(name, &folder.to_string_lossy());
 }

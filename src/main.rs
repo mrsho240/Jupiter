@@ -4,6 +4,7 @@
 mod game_files;
 mod model;
 mod node_flags;
+mod playback;
 mod ui;
 
 use bevy::asset::{LoadState, RenderAssetUsages, UnapprovedPathMode};
@@ -18,7 +19,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::{FileDragAndDrop, PrimaryWindow};
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 use bevy_wc3::{
-    Wc3Animation, Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
+    Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
     Wc3TextureSlot,
 };
 use game_files::{GameFiles, Pixels};
@@ -165,6 +166,7 @@ fn main() {
         })
         .init_resource::<Viewing>()
         .init_resource::<ViewArea>()
+        .init_resource::<playback::Playback>()
         .add_message::<OpenModel>()
         .add_systems(Startup, setup)
         .add_systems(EguiPrimaryContextPass, ui::draw)
@@ -175,6 +177,7 @@ fn main() {
                 open_dropped,
                 open_model,
                 check_load_error,
+                playback::apply,
                 orbit_camera,
             )
                 .chain(),
@@ -472,15 +475,6 @@ fn orbit_camera(
     let offset = Vec3::new(sin_yaw * cos_pitch, -cos_yaw * cos_pitch, sin_pitch);
     transform.translation = orbit.target + offset * orbit.distance;
     transform.look_at(orbit.target, Vec3::Z);
-}
-
-/// เปลี่ยน animation (ใช้จากหน้าจอ)
-pub fn play(animations: &mut Query<&mut Wc3Animation>, index: usize) {
-    for mut animation in animations {
-        if index < animation.sequences().len() {
-            animation.play(index);
-        }
-    }
 }
 
 // ---------- จำโฟลเดอร์ที่เลือกไว้ ----------

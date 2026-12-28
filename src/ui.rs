@@ -1,12 +1,12 @@
 //! ปุ่ม รายชื่อโมเดล และรายชื่อ animation
 
-use crate::{play, Library, OpenModel, OrbitCamera, Pick, ViewArea, Viewing};
+use crate::playback::{self, ModelAnimation, Playback};
+use crate::{Library, OpenModel, OrbitCamera, Pick, ViewArea, Viewing};
 use bevy::camera::Viewport;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::egui::{self, Key, RichText};
 use bevy_egui::EguiContexts;
-use bevy_wc3::Wc3Animation;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,7 +22,8 @@ pub fn draw(
     mut library: ResMut<Library>,
     viewing: Res<Viewing>,
     mut open: MessageWriter<OpenModel>,
-    mut animations: Query<&mut Wc3Animation>,
+    mut animation: ModelAnimation,
+    mut playback: ResMut<Playback>,
     mut area: ResMut<ViewArea>,
     mut camera: Single<&mut Camera, With<OrbitCamera>>,
     window: Single<&Window, With<PrimaryWindow>>,
@@ -33,6 +34,14 @@ pub fn draw(
         add_system_fonts(&ctx);
         *fonts_ready = true;
     }
+    // ปุ่มที่เพิ่งกดไม่ต้องจำไว้ ไม่งั้น Space กับลูกศรจะไปกดปุ่มนั้นซ้ำ
+    ctx.memory_mut(|memory| {
+        if let Some(focused) = memory.focused()
+            && focused != egui::Id::new(SEARCH_BOX)
+        {
+            memory.surrender_focus(focused);
+        }
+    });
     let mut root = egui::Ui::new(
         ctx.clone(),
         "root".into(),
@@ -44,9 +53,16 @@ pub fn draw(
     egui::Panel::bottom("help").show(&mut root, |ui| {
         ui.label(
             "Left drag: rotate   |   Right drag: move   |   Scroll: zoom   |   \
-             Up/Down: animation   |   Left/Right: model",
+             Up/Down: animation   |   Left/Right: model   |   Space: pause   |   , and . : step",
         );
     });
+    if let Some(summary) = &viewing.summary
+        && !summary.animations.is_empty()
+    {
+        egui::Panel::bottom("timeline").show(&mut root, |ui| {
+            playback::controls(ui, summary, &mut animation, &mut playback, !is_typing(ui));
+        });
+    }
     egui::Panel::left("models")
         .default_size(270.0)
         .show(&mut root, |ui| {
@@ -54,9 +70,9 @@ pub fn draw(
         });
     if viewing.summary.is_some() {
         egui::Panel::right("animations")
-            .default_size(210.0)
+            .default_size(230.0)
             .show(&mut root, |ui| {
-                model_info(ui, &viewing, library.game.is_some(), &mut animations)
+                model_info(ui, &viewing, library.game.is_some(), &mut animation)
             });
     }
 
@@ -222,7 +238,7 @@ fn model_info(
     ui: &mut egui::Ui,
     viewing: &Viewing,
     has_game: bool,
-    animations: &mut Query<&mut Wc3Animation>,
+    animation: &mut ModelAnimation,
 ) {
     let Some(summary) = &viewing.summary else {
         return;
@@ -262,12 +278,12 @@ fn model_info(
     ui.label(format!("{} animations", summary.animations.len()));
 
     let count = summary.animations.len();
-    let playing = animations.iter().next().map(|a| a.sequence());
+    let Ok(mut animation) = animation.single_mut() else {
+        return; // กำลังโหลด
+    };
     let mut moved = false;
-    if let Some(current) = playing
-        && count > 0
-        && !is_typing(ui)
-    {
+    if count > 0 && !is_typing(ui) {
+        let current = animation.sequence();
         let (down, up) = ui.input(|input| {
             (
                 input.key_pressed(Key::ArrowDown),
@@ -275,27 +291,32 @@ fn model_info(
             )
         });
         if down {
-            play(animations, (current + 1) % count);
+            animation.play((current + 1) % count);
         } else if up {
-            play(animations, (current + count - 1) % count);
+            animation.play((current + count - 1) % count);
         }
         moved = down || up;
     }
-    let playing = animations.iter().next().map(|a| a.sequence());
+    let playing = animation.sequence();
     egui::ScrollArea::vertical()
         .id_salt("animation list")
         .auto_shrink(false)
         .show(ui, |ui| {
-            for (index, name) in summary.animations.iter().enumerate() {
-                let button = egui::Button::selectable(playing == Some(index), name)
+            for (index, info) in summary.animations.iter().enumerate() {
+                let mut length = RichText::new(format!("{:.2}s", info.seconds));
+                if playing != index {
+                    length = length.weak();
+                }
+                let name = format!("{index}  {}", info.name);
+                let button = egui::Button::selectable(playing == index, name)
+                    .right_text(length)
                     .truncate()
                     .min_size(egui::vec2(ui.available_width(), 0.0));
                 let response = ui.add(button);
                 if response.clicked() {
-                    response.surrender_focus();
-                    play(animations, index);
+                    animation.play(index);
                 }
-                if moved && playing == Some(index) {
+                if moved && playing == index {
                     response.scroll_to_me(None);
                 }
             }

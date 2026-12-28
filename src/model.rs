@@ -13,8 +13,16 @@ pub struct ModelSummary {
     pub vertices: usize,
     pub center: Vec3,
     pub radius: f32,
-    pub animations: Vec<String>,
+    /// เรียงตามในไฟล์ ลำดับจึงตรงกับที่ SetUnitAnimationByIndex ใช้
+    pub animations: Vec<AnimationInfo>,
     pub textures: Vec<TextureRef>,
+}
+
+pub struct AnimationInfo {
+    pub name: String,
+    pub seconds: f64,
+    /// เล่นวนเอง (ท่าอย่าง Death มักเล่นครั้งเดียว)
+    pub looping: bool,
 }
 
 /// texture ที่โมเดลเรียกใช้
@@ -67,7 +75,11 @@ fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
         animations: model
             .sequences()
             .iter()
-            .map(|s| s.name.text().to_string())
+            .map(|s| AnimationInfo {
+                name: s.name.text().to_string(),
+                seconds: f64::from(s.interval[1].saturating_sub(s.interval[0])) / 1000.0,
+                looping: !s.flags.non_looping(),
+            })
             .collect(),
         textures: model
             .textures()

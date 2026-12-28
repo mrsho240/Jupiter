@@ -1,6 +1,6 @@
 //! ปุ่ม รายชื่อโมเดล และรายชื่อ animation
 
-use crate::{play, Library, OpenModel, OrbitCamera, ViewArea, Viewing};
+use crate::{play, Library, OpenModel, OrbitCamera, Pick, ViewArea, Viewing};
 use bevy::camera::Viewport;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -55,7 +55,9 @@ pub fn draw(
     if viewing.summary.is_some() {
         egui::Panel::right("animations")
             .default_size(210.0)
-            .show(&mut root, |ui| model_info(ui, &viewing, &mut animations));
+            .show(&mut root, |ui| {
+                model_info(ui, &viewing, library.game.is_some(), &mut animations)
+            });
     }
 
     // ที่เหลือตรงกลางคือพื้นที่ 3D
@@ -106,7 +108,7 @@ fn model_list(
     ui.horizontal(|ui| {
         let button = egui::Button::new(RichText::new("Open folder").size(16.0));
         if ui.add_enabled(!library.choosing, button).clicked() {
-            library.choose_folder();
+            library.choose_folder(Pick::Models);
         }
         if let Some(folder) = library.folder.clone()
             && ui
@@ -115,7 +117,23 @@ fn model_list(
         {
             library.open_folder(folder);
         }
+        let game = egui::Button::new("Game folder").selected(library.game.is_some());
+        let hint = match &library.game {
+            Some(game) => format!("Game textures: {}", game.folder.display()),
+            None => "Choose the Warcraft III folder (with war3.mpq)\nto show the game's own textures"
+                .to_string(),
+        };
+        if ui
+            .add_enabled(!library.choosing, game)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            library.choose_folder(Pick::Game);
+        }
     });
+    if let Some(error) = &library.game_error {
+        ui.colored_label(egui::Color32::from_rgb(255, 180, 80), error);
+    }
     let Some(folder) = library.folder.clone() else {
         return;
     };
@@ -200,7 +218,12 @@ fn model_list(
     });
 }
 
-fn model_info(ui: &mut egui::Ui, viewing: &Viewing, animations: &mut Query<&mut Wc3Animation>) {
+fn model_info(
+    ui: &mut egui::Ui,
+    viewing: &Viewing,
+    has_game: bool,
+    animations: &mut Query<&mut Wc3Animation>,
+) {
     let Some(summary) = &viewing.summary else {
         return;
     };
@@ -226,8 +249,12 @@ fn model_info(ui: &mut egui::Ui, viewing: &Viewing, animations: &mut Query<&mut 
                         }
                     });
                 ui.label(
-                    RichText::new("Put these files next to the model, then click it again.")
-                        .weak(),
+                    RichText::new(if has_game {
+                        "Put these files next to the model, then click it again."
+                    } else {
+                        "These may come from the game. Click \"Game folder\" on the left."
+                    })
+                    .weak(),
                 );
             });
     }

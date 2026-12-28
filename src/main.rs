@@ -1,6 +1,7 @@
 // ตอน build --release จะไม่มีหน้าต่างดำโผล่มาด้วย
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod game_files;
 mod model;
 mod node_flags;
 mod ui;
@@ -20,6 +21,7 @@ use bevy_wc3::{
     Wc3Animation, Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
     Wc3TextureSlot,
 };
+use game_files::{GameFiles, Pixels};
 use model::{ModelSummary, TextureRef};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
@@ -35,31 +37,57 @@ pub struct Library {
     pub scanning: bool,
     pub choosing: bool,
     pub search: String,
+    /// ไฟล์เกม สำหรับ texture ที่มากับ Warcraft III
+    pub game: Option<GameFiles>,
+    pub game_error: Option<String>,
     sender: Sender<Found>,
     receiver: Mutex<Receiver<Found>>,
 }
 
 /// ผลจากงานที่ทำอยู่เบื้องหลัง (หน้าต่างจะได้ไม่ค้าง)
 enum Found {
-    Chosen(Option<PathBuf>),
+    Chosen(Pick, Option<PathBuf>),
     Models(PathBuf, Vec<PathBuf>),
 }
 
+/// กำลังเลือกโฟลเดอร์อะไร
+#[derive(Clone, Copy)]
+pub enum Pick {
+    Models,
+    Game,
+}
+
 impl Library {
-    pub fn choose_folder(&mut self) {
+    pub fn choose_folder(&mut self, pick: Pick) {
         if self.choosing {
             return;
         }
         self.choosing = true;
         let sender = self.sender.clone();
-        let start = self.folder.clone();
+        let (title, start) = match pick {
+            Pick::Models => ("Choose a model folder", self.folder.clone()),
+            Pick::Game => (
+                "Choose the Warcraft III folder (with war3.mpq)",
+                self.game.as_ref().map(|game| game.folder.clone()),
+            ),
+        };
         thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new().set_title("Choose a model folder");
+            let mut dialog = rfd::FileDialog::new().set_title(title);
             if let Some(start) = start {
                 dialog = dialog.set_directory(start);
             }
-            let _ = sender.send(Found::Chosen(dialog.pick_folder()));
+            let _ = sender.send(Found::Chosen(pick, dialog.pick_folder()));
         });
+    }
+
+    fn open_game(&mut self, folder: &Path) {
+        match GameFiles::open(folder) {
+            Ok(game) => {
+                self.game = Some(game);
+                self.game_error = None;
+            }
+            Err(error) => self.game_error = Some(error),
+        }
     }
 
     pub fn open_folder(&mut self, folder: PathBuf) {
@@ -130,6 +158,8 @@ fn main() {
             scanning: false,
             choosing: false,
             search: String::new(),
+            game: None,
+            game_error: None,
             sender,
             receiver: Mutex::new(receiver),
         })
@@ -192,11 +222,14 @@ fn setup(
         },
     ));
 
+    if let Some(folder) = load_folder(GAME_FOLDER) {
+        library.open_game(&folder);
+    }
     // เปิดจาก command line หรือเปิดโฟลเดอร์ล่าสุดให้
     if let Some(arg) = env::args_os().nth(1) {
         let path = std::path::absolute(&arg).unwrap_or_else(|_| arg.into());
         open_path(path, &mut library, &mut open);
-    } else if let Some(folder) = last_folder() {
+    } else if let Some(folder) = load_folder(MODEL_FOLDER) {
         library.open_folder(folder);
     }
 }
@@ -204,7 +237,7 @@ fn setup(
 /// ถ้าเป็นโฟลเดอร์ให้ค้นหาโมเดล ถ้าเป็นไฟล์ให้เปิดดูเลย
 fn open_path(path: PathBuf, library: &mut Library, open: &mut MessageWriter<OpenModel>) {
     if path.is_dir() {
-        save_last_folder(&path);
+        save_folder(MODEL_FOLDER, &path);
         library.open_folder(path);
         return;
     }
@@ -218,15 +251,32 @@ fn open_path(path: PathBuf, library: &mut Library, open: &mut MessageWriter<Open
     open.write(OpenModel(path));
 }
 
-fn receive_background_work(mut library: ResMut<Library>) {
+fn receive_background_work(
+    mut library: ResMut<Library>,
+    viewing: Res<Viewing>,
+    mut open: MessageWriter<OpenModel>,
+) {
     let found: Vec<Found> = library.receiver.lock().unwrap().try_iter().collect();
     for item in found {
         match item {
-            Found::Chosen(folder) => {
+            Found::Chosen(pick, folder) => {
                 library.choosing = false;
-                if let Some(folder) = folder {
-                    save_last_folder(&folder);
-                    library.open_folder(folder);
+                let Some(folder) = folder else { continue };
+                match pick {
+                    Pick::Models => {
+                        save_folder(MODEL_FOLDER, &folder);
+                        library.open_folder(folder);
+                    }
+                    Pick::Game => {
+                        library.open_game(&folder);
+                        if library.game_error.is_none() {
+                            save_folder(GAME_FOLDER, &folder);
+                            // เปิดโมเดลเดิมซ้ำ เพื่อใส่ texture ที่เพิ่งหาเจอ
+                            if let Some(path) = &viewing.path {
+                                open.write(OpenModel(path.clone()));
+                            }
+                        }
+                    }
                 }
             }
             // ถ้าเปลี่ยนโฟลเดอร์ไปแล้วระหว่างค้นหา ให้ทิ้งผลเก่า
@@ -257,6 +307,7 @@ fn open_model(
     assets: Res<AssetServer>,
     mut images: ResMut<Assets<Image>>,
     mut viewing: ResMut<Viewing>,
+    library: Res<Library>,
     old: Query<Entity, With<Wc3ModelInstance>>,
     mut camera: Single<&mut OrbitCamera>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
@@ -281,24 +332,44 @@ fn open_model(
         }
     };
 
-    // 1 = team color, 2 = team glow (ของจริงอยู่ในไฟล์เกม เลยใช้สีแดงแทน)
+    let game_texture = |name: &str| library.game.as_ref()?.texture(name);
+
+    // 1 = team color, 2 = team glow (ถ้ายังไม่ได้เลือกโฟลเดอร์เกม ใช้สีแดงแทน)
     let mut bindings = Wc3TextureBindings::default();
-    bindings.set_replaceable(1, images.add(solid_color([255, 3, 3, 255])));
-    bindings.set_replaceable(2, images.add(solid_color([60, 0, 0, 255])));
+    for (id, name, fallback) in [
+        (1, "TeamColor", [255, 3, 3, 255]),
+        (2, "TeamGlow", [60, 0, 0, 255]),
+    ] {
+        let image = game_texture(&format!("ReplaceableTextures\\{name}\\{name}00.blp"))
+            .map_or_else(|| solid_color(fallback), to_image);
+        bindings.set_replaceable(id, images.add(image));
+    }
     let folder = path.parent().unwrap_or(Path::new(""));
     for texture in &summary.textures {
+        let sampler = sampler(texture);
+        let slot = Wc3TextureSlot::Bitmap(texture.index);
         match model::find_texture(folder, &texture.path) {
             Some(file) => {
-                let sampler = sampler(texture);
                 let image = assets
                     .load_builder()
                     .with_settings(move |settings: &mut ImageLoaderSettings| {
                         settings.sampler = sampler.clone();
                     })
                     .load(file);
-                bindings.set_slot(Wc3TextureSlot::Bitmap(texture.index), image);
+                bindings.set_slot(slot, image);
             }
-            None => viewing.missing.push(texture.path.clone()),
+            None => {
+                let mut image = match game_texture(&texture.path) {
+                    Some(pixels) => to_image(pixels),
+                    None => {
+                        viewing.missing.push(texture.path.clone());
+                        // เอฟเฟกต์ที่หาภาพไม่เจอให้มองไม่เห็น ดีกว่าเป็นแผ่นขาวบัง
+                        solid_color(if texture.solid { [255; 4] } else { [0; 4] })
+                    }
+                };
+                image.sampler = sampler;
+                bindings.set_slot(slot, images.add(image));
+            }
         }
     }
 
@@ -342,14 +413,22 @@ fn sampler(texture: &TextureRef) -> ImageSampler {
 }
 
 fn solid_color(rgba: [u8; 4]) -> Image {
-    Image::new_fill(
+    to_image(Pixels {
+        width: 1,
+        height: 1,
+        rgba: rgba.to_vec(),
+    })
+}
+
+fn to_image(pixels: Pixels) -> Image {
+    Image::new(
         Extent3d {
-            width: 1,
-            height: 1,
+            width: pixels.width,
+            height: pixels.height,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        &rgba,
+        pixels.rgba,
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     )
@@ -404,27 +483,32 @@ pub fn play(animations: &mut Query<&mut Wc3Animation>, index: usize) {
     }
 }
 
-// ---------- จำโฟลเดอร์ล่าสุด ----------
+// ---------- จำโฟลเดอร์ที่เลือกไว้ ----------
 
-fn settings_file() -> Option<PathBuf> {
+const MODEL_FOLDER: &str = "last_folder.txt";
+const GAME_FOLDER: &str = "game_folder.txt";
+
+fn settings_file(name: &str) -> Option<PathBuf> {
     let base = env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("Jupiter").join("last_folder.txt"))
+    Some(base.join("Jupiter").join(name))
 }
 
-fn last_folder() -> Option<PathBuf> {
-    let folder = PathBuf::from(fs::read_to_string(settings_file()?).ok()?.trim());
+fn load_folder(name: &str) -> Option<PathBuf> {
+    let folder = PathBuf::from(fs::read_to_string(settings_file(name)?).ok()?.trim());
     folder.is_dir().then_some(folder)
 }
 
-fn save_last_folder(folder: &Path) {
-    let Some(file) = settings_file() else { return };
+fn save_folder(name: &str, folder: &Path) {
+    let Some(file) = settings_file(name) else {
+        return;
+    };
     let saved = file
         .parent()
         .map_or(Ok(()), fs::create_dir_all)
         .and_then(|_| fs::write(&file, folder.to_string_lossy().as_bytes()));
     if let Err(error) = saved {
-        warn!("cannot save last folder: {error}");
+        warn!("cannot save folder: {error}");
     }
 }

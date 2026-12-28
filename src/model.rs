@@ -1,9 +1,11 @@
 //! อ่านข้อมูลจากไฟล์โมเดล และหาไฟล์โมเดล/texture ในโฟลเดอร์
 
 use bevy::math::Vec3;
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use wc3::model::materials::LayerFilterMode;
 use wc3::model::mdl::Read as _;
 use wc3::model::{visit_model, DynamicModel, Model, ModelVersion};
 
@@ -23,6 +25,8 @@ pub struct TextureRef {
     /// ให้ภาพวนซ้ำแนวนอน/แนวตั้งเมื่อเกินขอบ
     pub wrap_width: bool,
     pub wrap_height: bool,
+    /// ใช้เป็นพื้นผิวทึบ (ไม่ใช่เอฟเฟกต์โปร่งแสง)
+    pub solid: bool,
 }
 
 pub fn load(path: &Path) -> Result<ModelSummary, Box<dyn Error>> {
@@ -44,6 +48,18 @@ fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
         .map(Vec3::from_array)
         .collect();
     let (center, radius) = framing(&vertices);
+    let solid: HashSet<u32> = model
+        .materials()
+        .iter()
+        .flat_map(|material| material.layers.iter())
+        .filter(|layer| {
+            matches!(
+                layer.filter_mode,
+                LayerFilterMode::None | LayerFilterMode::Transparent
+            )
+        })
+        .filter_map(|layer| layer.texture_id.value().copied())
+        .collect();
     ModelSummary {
         vertices: vertices.len(),
         center,
@@ -63,6 +79,7 @@ fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
                 path: t.path.text().to_string(),
                 wrap_width: t.flags.wrap_width(),
                 wrap_height: t.flags.wrap_height(),
+                solid: solid.contains(&(index as u32)),
             })
             .filter(|t| !t.path.is_empty())
             .collect(),
@@ -75,6 +92,12 @@ fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
 fn framing(vertices: &[Vec3]) -> (Vec3, f32) {
     if vertices.is_empty() {
         return (Vec3::ZERO, 100.0);
+    }
+    // เอฟเฟกต์แผ่นเดียวมีจุดแค่ไม่กี่จุด ใช้ค่ากลางไม่ได้ ต้องใช้กรอบทั้งหมด
+    if vertices.len() < 200 {
+        let min = vertices.iter().copied().reduce(Vec3::min).unwrap();
+        let max = vertices.iter().copied().reduce(Vec3::max).unwrap();
+        return ((min + max) * 0.5, ((max - min).length() * 0.5).max(1.0));
     }
     let median = |axis: usize| {
         let mut values: Vec<f32> = vertices.iter().map(|v| v[axis]).collect();

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod model;
+mod node_flags;
 mod ui;
 
 use bevy::asset::{LoadState, RenderAssetUsages, UnapprovedPathMode};
@@ -118,6 +119,7 @@ fn main() {
             Wc3BevyPlugin,
             EguiPlugin::default(),
         ))
+        .init_asset_loader::<node_flags::FixedModelLoader>()
         .insert_resource(ClearColor(Color::srgb(0.13, 0.14, 0.17)))
         .insert_resource(Library {
             folder: None,

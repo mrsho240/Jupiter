@@ -28,23 +28,17 @@ pub fn load(path: &Path) -> Result<ModelSummary, Box<dyn Error>> {
 }
 
 fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
-    // หาขนาดจริงจาก vertex เพราะค่าที่เขียนไว้ในไฟล์บางโมเดลเพี้ยน
-    let (mut min, mut max, mut vertices) = (Vec3::MAX, Vec3::MIN, 0);
-    for geoset in model.geosets().iter() {
-        for v in geoset.vertices().iter() {
-            let v = Vec3::new(v[0], v[1], v[2]);
-            min = min.min(v);
-            max = max.max(v);
-            vertices += 1;
-        }
-    }
-    if vertices == 0 {
-        (min, max) = (Vec3::splat(-50.0), Vec3::splat(50.0));
-    }
+    let vertices: Vec<Vec3> = model
+        .geosets()
+        .iter()
+        .flat_map(|geoset| geoset.vertices().to_vec())
+        .map(Vec3::from_array)
+        .collect();
+    let (center, radius) = framing(&vertices);
     ModelSummary {
-        vertices,
-        center: (min + max) * 0.5,
-        radius: ((max - min).length() * 0.5).max(1.0),
+        vertices: vertices.len(),
+        center,
+        radius,
         animations: model
             .sequences()
             .iter()
@@ -59,6 +53,25 @@ fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
             .filter(|(_, p)| !p.is_empty())
             .collect(),
     }
+}
+
+/// จุดกลางและขนาดสำหรับตั้งกล้อง
+///
+/// ใช้ค่ากลางและตัด 5% ที่อยู่ไกลสุดออก แผ่นเอฟเฟกต์ใหญ่ ๆ จะได้ไม่ทำให้กล้องเล็งพลาดตัวละคร
+fn framing(vertices: &[Vec3]) -> (Vec3, f32) {
+    if vertices.is_empty() {
+        return (Vec3::ZERO, 100.0);
+    }
+    let median = |axis: usize| {
+        let mut values: Vec<f32> = vertices.iter().map(|v| v[axis]).collect();
+        values.sort_by(f32::total_cmp);
+        values[values.len() / 2]
+    };
+    let center = Vec3::new(median(0), median(1), median(2));
+    let mut distances: Vec<f32> = vertices.iter().map(|v| v.distance(center)).collect();
+    distances.sort_by(f32::total_cmp);
+    let radius = distances[(distances.len() - 1) * 95 / 100];
+    (center, radius.max(1.0))
 }
 
 /// หา texture ข้างโมเดล: ลอง path เต็มก่อน แล้วค่อยลองแค่ชื่อไฟล์

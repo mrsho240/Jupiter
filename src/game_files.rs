@@ -61,6 +61,10 @@ impl GameFiles {
         })
     }
 
+    pub fn count(&self) -> usize {
+        self.archives.lock().unwrap().len()
+    }
+
     /// หาและถอด texture ถ้าไม่มีหรือไฟล์เสียจะได้ None
     pub fn texture(&self, name: &str) -> Option<Pixels> {
         // บางโมเดลเขียนนามสกุล .tga แต่ในเกมเก็บเป็น .blp

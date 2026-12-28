@@ -1,635 +1,421 @@
-//! ปุ่ม รายชื่อโมเดล และรายชื่อ animation
+//! รูปตัวอย่างโมเดล วาดหลายตัวพร้อมกันอยู่เบื้องหลัง แล้วเก็บเป็น PNG ไว้ใช้ครั้งหน้า
 
-use crate::playback::{self, ModelAnimation, Playback};
-use crate::effects::{game_name, Effects};
-use crate::tags::Tags;
-use crate::team_color::{Team, TEAMS};
-use crate::thumbnails::Thumbnails;
-use crate::{Library, OpenModel, OrbitCamera, Pick, ViewArea, Viewing};
-use bevy::camera::Viewport;
+use crate::model::{self, ModelSummary};
+use crate::team_color::Team;
+use crate::{settings_file, textures, Library};
+use bevy::app::Propagate;
+use bevy::asset::{LoadState, RenderAssetUsages};
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::RenderTarget;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
-use bevy_egui::egui::{self, Key, RichText};
-use bevy_egui::EguiContexts;
-use std::path::PathBuf;
-use std::sync::Arc;
+use bevy::render::render_resource::TextureFormat;
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool, Task};
+use bevy_egui::egui::TextureId;
+use bevy_egui::{EguiTextureHandle, EguiUserTextures};
+use bevy_wc3::{Wc3Animation, Wc3ModelAsset, Wc3ModelInstance, Wc3NodeCamera};
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::{fs, thread};
 
-const SEARCH_BOX: &str = "search box";
-const TAG_BOX: &str = "tag box";
-const ORANGE: egui::Color32 = egui::Color32::from_rgb(255, 180, 80);
-const GOLD: egui::Color32 = egui::Color32::from_rgb(255, 205, 60);
+const SIZE: u32 = 192;
+/// จำนวนรูปที่ทำพร้อมกัน แต่ละช่องมีกล้องและชั้นภาพของตัวเอง
+const SLOTS: usize = 4;
+/// จำนวนรูปที่เก็บในหน่วยความจำ
+const KEEP: usize = 400;
+const FOLDER: &str = "thumbnails";
+const SWITCH: &str = "pictures.txt";
+const BACKGROUND: Color = Color::srgb(0.09, 0.12, 0.17);
 
-fn is_text_box(id: egui::Id) -> bool {
-    id == egui::Id::new(SEARCH_BOX) || id == egui::Id::new(TAG_BOX)
+/// ชั้นภาพของช่อง กล้องหลัก (ชั้น 0) มองไม่เห็น
+fn layer(slot: usize) -> RenderLayers {
+    RenderLayers::layer(slot + 1)
 }
 
-/// กำลังพิมพ์อยู่ไหม (ถ้าใช่ ปุ่มลูกศรต้องไม่ไปเปลี่ยนโมเดล)
-fn is_typing(ui: &egui::Ui) -> bool {
-    ui.memory(|memory| memory.focused().is_some_and(is_text_box))
+/// ชั้นภาพทั้งหมด สำหรับแสงหลัก
+pub fn layers_with_main() -> RenderLayers {
+    RenderLayers::from_iter(0..=SLOTS)
 }
 
-pub fn draw(
-    mut contexts: EguiContexts,
-    mut library: ResMut<Library>,
-    viewing: Res<Viewing>,
-    mut open: MessageWriter<OpenModel>,
-    mut animation: ModelAnimation,
-    mut playback: ResMut<Playback>,
-    mut team: ResMut<Team>,
-    mut tags: ResMut<Tags>,
-    mut effects: ResMut<Effects>,
+/// วางแต่ละช่องไว้ไกลกัน แสงจากโมเดลจะได้ไม่ไปโดนตัวอื่น
+fn place(slot: usize) -> Vec3 {
+    Vec3::new(0.0, 0.0, -50_000.0 * (slot + 1) as f32)
+}
+
+#[derive(Resource)]
+pub struct Thumbnails {
+    /// แสดงรูปในรายชื่อด้านซ้าย
+    pub enabled: bool,
+    /// โมเดลที่กำลังแสดงอยู่บนจอ
+    pub wanted: Vec<PathBuf>,
+    ready: HashMap<PathBuf, (Handle<Image>, TextureId)>,
+    failed: HashSet<PathBuf>,
+    slots: [Option<Job>; SLOTS],
+    targets: Vec<Handle<Image>>,
+    /// เคยถ่ายติดแล้ว แปลว่าการ์ดจอพร้อม รูปที่ว่างหลังจากนี้คือว่างจริง
+    proven: bool,
+}
+
+struct Job {
+    path: PathBuf,
+    cache: Option<PathBuf>,
+    started: Instant,
+    step: Step,
+}
+
+enum Step {
+    Reading(Task<Option<ModelSummary>>),
+    Drawing {
+        root: Entity,
+        model: Handle<Wc3ModelAsset>,
+        textures: Vec<Handle<Image>>,
+        sequence: usize,
+        /// เวลาที่โหลดครบ
+        posed: Option<Instant>,
+        is_effect: bool,
+        attempts: u32,
+        /// ลายนิ้วมือของภาพครั้งก่อน ใช้ดูว่าโมเดลขึ้นครบแล้วหรือยัง
+        last: Option<u64>,
+        capturing: bool,
+    },
+}
+
+#[derive(Component)]
+pub struct ThumbnailCamera(usize);
+
+#[derive(Component)]
+pub struct ThumbnailModel;
+
+impl Thumbnails {
+    pub fn get(&self, path: &Path) -> Option<TextureId> {
+        self.ready.get(path).map(|(_, id)| *id)
+    }
+
+    pub fn failed(&self, path: &Path) -> bool {
+        self.failed.contains(path)
+    }
+
+    pub fn save_switch(&self) {
+        if let Some(file) = settings_file(SWITCH) {
+            let _ = fs::create_dir_all(file.parent().unwrap_or(Path::new("")));
+            let _ = fs::write(file, if self.enabled { "on" } else { "off" });
+        }
+    }
+
+    /// ทำรูปทั้งหมดใหม่ เช่น หลังเลือกโฟลเดอร์เกม
+    pub fn redo(&mut self, egui_textures: &mut EguiUserTextures) {
+        for (_, (image, _)) in self.ready.drain() {
+            egui_textures.remove_image(image.id());
+        }
+        self.failed.clear();
+        if let Some(folder) = settings_file(FOLDER) {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+}
+
+pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    let mut targets = Vec::new();
+    for slot in 0..SLOTS {
+        let target = images.add(Image::new_target_texture(
+            SIZE,
+            SIZE,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        ));
+        commands.spawn((
+            Camera3d::default(),
+            Tonemapping::None,
+            Msaa::Sample4,
+            Camera {
+                order: -1 - slot as isize,
+                is_active: false,
+                clear_color: ClearColorConfig::Custom(BACKGROUND),
+                ..default()
+            },
+            RenderTarget::Image(target.clone().into()),
+            layer(slot),
+            ThumbnailCamera(slot),
+        ));
+        targets.push(target);
+    }
+    let enabled = settings_file(SWITCH)
+        .and_then(|file| fs::read_to_string(file).ok())
+        .is_some_and(|text| text.trim() == "on");
+    commands.insert_resource(Thumbnails {
+        enabled,
+        wanted: Vec::new(),
+        ready: HashMap::new(),
+        failed: HashSet::new(),
+        slots: [const { None }; SLOTS],
+        targets,
+        proven: false,
+    });
+}
+
+/// ชื่อไฟล์รูปเปลี่ยนตามวันที่และขนาดของโมเดล แก้โมเดลแล้วจะได้รูปใหม่
+fn cache_file(path: &Path) -> Option<PathBuf> {
+    let details = fs::metadata(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    (path, details.len(), details.modified().ok()?, SIZE).hash(&mut hasher);
+    Some(settings_file(FOLDER)?.join(format!("{:016x}.png", hasher.finish())))
+}
+
+/// เลือกโมเดลถัดไปที่ต้องทำรูป
+pub fn start(
     mut thumbnails: ResMut<Thumbnails>,
-    mut area: ResMut<ViewArea>,
-    mut camera: Single<&mut Camera, With<OrbitCamera>>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    mut fonts_ready: Local<bool>,
-) -> Result {
-    let ctx = contexts.ctx_mut()?.clone();
-    if !*fonts_ready {
-        add_system_fonts(&ctx);
-        *fonts_ready = true;
-    }
-    // ปุ่มที่เพิ่งกดไม่ต้องจำไว้ ไม่งั้น Space กับลูกศรจะไปกดปุ่มนั้นซ้ำ
-    ctx.memory_mut(|memory| {
-        if let Some(focused) = memory.focused()
-            && !is_text_box(focused)
-        {
-            memory.surrender_focus(focused);
-        }
-    });
-    let mut root = egui::Ui::new(
-        ctx.clone(),
-        "root".into(),
-        egui::UiBuilder::new()
-            .layer_id(egui::LayerId::background())
-            .max_rect(ctx.viewport_rect()),
-    );
-
-    egui::Panel::bottom("help").show(&mut root, |ui| {
-        ui.label(
-            "Left drag: rotate   |   Right drag: move   |   Scroll: zoom   |   \
-             Up/Down: animation   |   Left/Right: model   |   Space: pause   |   , and . : step",
-        );
-    });
-    if let Some(summary) = &viewing.summary
-        && !summary.animations.is_empty()
-    {
-        egui::Panel::bottom("timeline").show(&mut root, |ui| {
-            playback::controls(ui, summary, &mut animation, &mut playback, !is_typing(ui));
-        });
-    }
-    egui::Panel::left("models")
-        .default_size(290.0)
-        .show(&mut root, |ui| {
-            let list = &mut List {
-                library: &mut library,
-                viewing: &viewing,
-                tags: &mut tags,
-                effects: &mut effects,
-                thumbnails: &mut thumbnails,
-            };
-            model_list(ui, list, &mut open)
-        });
-    if viewing.summary.is_some() {
-        egui::Panel::right("animations")
-            .default_size(230.0)
-            .show(&mut root, |ui| {
-                model_tools(ui, &viewing, &mut library, &mut team);
-                model_tags(ui, &viewing, &mut tags);
-                attached_effects(ui, &viewing, &mut effects);
-                model_info(ui, &viewing, library.game.is_some(), &mut animation)
-            });
-    }
-
-    // ที่เหลือตรงกลางคือพื้นที่ 3D
-    let rest = root.available_rect_before_wrap();
-    area.0 = Rect::new(rest.min.x, rest.min.y, rest.max.x, rest.max.y);
-    let scale = window.scale_factor();
-    let window_size = window.physical_size();
-    let position = (area.0.min * scale).as_uvec2().min(window_size);
-    let size = (area.0.size() * scale)
-        .as_uvec2()
-        .min(window_size - position);
-    camera.is_active = size.x > 0 && size.y > 0;
-    if camera.is_active {
-        camera.viewport = Some(Viewport {
-            physical_position: position,
-            physical_size: size,
-            ..default()
-        });
-    }
-
-    let message = if let Some(error) = &viewing.error {
-        Some(format!("Cannot open this model\n\n{error}"))
-    } else if viewing.path.is_none() {
-        Some(if library.folder.is_none() {
-            "Click \"Open folder\" and choose where your models are,\nor drop a .mdx file here"
-                .to_string()
-        } else {
-            "Click a model on the left".to_string()
-        })
-    } else {
-        None
-    };
-    if let Some(message) = message {
-        root.scope_builder(egui::UiBuilder::new().max_rect(rest.shrink(20.0)), |ui| {
-            ui.centered_and_justified(|ui| ui.label(RichText::new(message).size(20.0)));
-        });
-    }
-    Ok(())
-}
-
-/// สิ่งที่แผงรายชื่อต้องใช้
-struct List<'a> {
-    library: &'a mut Library,
-    viewing: &'a Viewing,
-    tags: &'a mut Tags,
-    effects: &'a mut Effects,
-    thumbnails: &'a mut Thumbnails,
-}
-
-fn model_list(ui: &mut egui::Ui, list: &mut List, open: &mut MessageWriter<OpenModel>) {
-    let List {
-        library,
-        viewing,
-        tags,
-        effects,
-        thumbnails,
-    } = list;
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let button = egui::Button::new(RichText::new("Open folder").size(16.0));
-        if ui.add_enabled(!library.choosing, button).clicked() {
-            library.choose_folder(Pick::Models);
-        }
-        if let Some(folder) = library.folder.clone()
-            && ui
-                .add_enabled(!library.scanning, egui::Button::new("Refresh"))
-                .clicked()
-        {
-            library.open_folder(folder);
-        }
-        let game = egui::Button::new("Game folder").selected(library.game.is_some());
-        let hint = match &library.game {
-            Some(game) => format!("Game textures: {}", game.folder.display()),
-            None => "Choose the Warcraft III folder (with war3.mpq)\nto show the game's own textures"
-                .to_string(),
-        };
-        if ui
-            .add_enabled(!library.choosing, game)
-            .on_hover_text(hint)
-            .clicked()
-        {
-            library.choose_folder(Pick::Game);
-        }
-    });
-    if let Some(error) = &library.game_error {
-        ui.colored_label(ORANGE, error);
-    }
-    let Some(folder) = library.folder.clone() else {
-        return;
-    };
-    ui.add(egui::Label::new(RichText::new(folder.to_string_lossy()).weak()).truncate());
-    ui.horizontal(|ui| {
-        let clear = ui.add_enabled(!library.search.is_empty(), egui::Button::new("Clear"));
-        if clear.clicked() {
-            library.search.clear();
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut library.search)
-                .id(egui::Id::new(SEARCH_BOX))
-                .hint_text("Search models")
-                .desired_width(f32::INFINITY),
-        );
-    });
-
-    ui.horizontal_wrapped(|ui| {
-        let star = RichText::new("★").color(GOLD);
-        if ui
-            .selectable_label(tags.only_favorites, star)
-            .on_hover_text("Show favorites only")
-            .clicked()
-        {
-            tags.only_favorites = !tags.only_favorites;
-        }
-        for tag in tags.all() {
-            let selected = tags.filter.as_ref() == Some(&tag);
-            if ui.selectable_label(selected, &tag).clicked() {
-                tags.filter = (!selected).then_some(tag);
-            }
-        }
-    });
-
-    // พิมพ์หลายคำได้ เช่น "pgr attack" จะหาอันที่มีครบทุกคำ
-    let search = library.search.to_lowercase();
-    let words: Vec<&str> = search.split_whitespace().collect();
-    let shown: Vec<(&PathBuf, String)> = library
-        .models
-        .iter()
-        .map(|path| {
-            let relative = path.strip_prefix(&folder).unwrap_or(path);
-            (path, relative.to_string_lossy().into_owned())
-        })
-        .filter(|(path, _)| tags.shows(path))
-        .filter(|(path, name)| {
-            // ค้นจากแท็กได้ด้วย
-            let mut name = name.to_lowercase();
-            for tag in tags.get(path).into_iter().flat_map(|entry| &entry.tags) {
-                name.push(' ');
-                name.push_str(&tag.to_lowercase());
-            }
-            words.iter().all(|word| name.contains(word))
-        })
-        .collect();
-
-    ui.horizontal(|ui| {
-        if library.scanning {
-            ui.label("Searching...");
-        } else {
-            ui.label(format!("{} of {} models", shown.len(), library.models.len()));
-        }
-        if ui.checkbox(&mut thumbnails.enabled, "Pictures").changed() {
-            thumbnails.save_switch();
-        }
-    });
-    if effects.picking {
-        ui.horizontal(|ui| {
-            ui.colored_label(ORANGE, "Click an effect to attach");
-            if ui.button("Cancel").clicked() {
-                effects.picking = false;
-            }
-        });
-    }
-    ui.separator();
-
-    let selected = shown
-        .iter()
-        .position(|(path, _)| Some(*path) == viewing.path.as_ref());
-    let mut go_to = None;
-    if !shown.is_empty() && !is_typing(ui) {
-        let (next, previous) = ui.input(|input| {
-            (
-                input.key_pressed(Key::ArrowRight),
-                input.key_pressed(Key::ArrowLeft),
-            )
-        });
-        if next {
-            go_to = Some(selected.map_or(0, |i| (i + 1) % shown.len()));
-        } else if previous {
-            go_to = Some(selected.map_or(0, |i| (i + shown.len() - 1) % shown.len()));
-        }
-    }
-
-    let picture = 48.0;
-    let row_height = if thumbnails.enabled {
-        picture + 4.0
-    } else {
-        ui.spacing().interact_size.y
-    };
-    let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
-    if let Some(index) = go_to {
-        open.write(OpenModel(shown[index].0.clone()));
-        // เลื่อนรายชื่อให้เห็นตัวที่เลือก
-        let row = row_height + ui.spacing().item_spacing.y;
-        let offset = index as f32 * row - ui.available_height() * 0.5;
-        scroll = scroll.vertical_scroll_offset(offset.max(0.0));
-    }
-    // วาดเฉพาะแถวที่มองเห็น มีเป็นหมื่นโมเดลก็ไม่ช้า
-    let points = viewing
-        .summary
-        .as_ref()
-        .map_or(&[][..], |summary| &summary.attachments);
-    let mut toggled = None;
-    scroll.show_rows(ui, row_height, shown.len(), |ui, rows| {
-        for index in rows {
-            let (path, relative) = &shown[index];
-            let size = egui::vec2(ui.available_width(), row_height);
-            let layout = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(size, layout, |ui| {
-                let favorite = tags.is_favorite(path);
-                let star = if favorite {
-                    RichText::new("★").color(GOLD)
-                } else {
-                    RichText::new("☆").weak()
-                };
-                if ui.add(egui::Button::new(star).frame(false)).clicked() {
-                    toggled = Some((*path).clone());
-                }
-                if thumbnails.enabled {
-                    thumbnails.wanted.push((*path).clone());
-                    let size = egui::Vec2::splat(picture);
-                    if let Some(id) = thumbnails.get(path) {
-                        ui.image((id, size));
-                    } else {
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
-                        if thumbnails.failed(path) {
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "?",
-                                egui::FontId::proportional(20.0),
-                                ui.visuals().weak_text_color(),
-                            );
-                        }
-                    }
-                }
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let button = egui::Button::selectable(selected == Some(index), name)
-                    .right_text("") // ดันชื่อไปชิดซ้าย
-                    .truncate()
-                    .min_size(egui::vec2(ui.available_width(), row_height));
-                let response = ui.add(button).on_hover_text(relative);
-                if response.clicked() {
-                    response.surrender_focus(); // ให้ปุ่มลูกศรใช้เปลี่ยนโมเดลได้ต่อ
-                    if effects.picking {
-                        effects.add((*path).clone(), points);
-                    } else {
-                        open.write(OpenModel((*path).clone()));
-                    }
-                }
-            });
-        }
-    });
-    if let Some(path) = toggled {
-        tags.toggle_favorite(&path);
-    }
-}
-
-/// แท็กของโมเดลที่ดูอยู่
-fn model_tags(ui: &mut egui::Ui, viewing: &Viewing, tags: &mut Tags) {
-    let Some(path) = &viewing.path else { return };
-    let current: Vec<String> = tags
-        .get(path)
-        .map(|entry| entry.tags.iter().cloned().collect())
-        .unwrap_or_default();
-    ui.horizontal_wrapped(|ui| {
-        for tag in current {
-            if ui
-                .button(format!("{tag}  ×"))
-                .on_hover_text("Remove this tag")
-                .clicked()
-            {
-                tags.remove_tag(path, &tag);
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        let add = egui::Button::new("Add tag");
-        let clicked = ui.add_enabled(!tags.typing.trim().is_empty(), add).clicked();
-        let text = ui.add(
-            egui::TextEdit::singleline(&mut tags.typing)
-                .id(egui::Id::new(TAG_BOX))
-                .hint_text("Boss, team 1...")
-                .desired_width(f32::INFINITY),
-        );
-        let entered = text.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-        if clicked || entered {
-            tags.add_typed(path);
-        }
-    });
-}
-
-/// เอฟเฟกต์ที่ลองติดกับตัวละคร
-fn attached_effects(ui: &mut egui::Ui, viewing: &Viewing, effects: &mut Effects) {
-    let Some(summary) = &viewing.summary else {
-        return;
-    };
-    let hint = "Then click an effect in the list on the left";
-    if ui
-        .selectable_label(effects.picking, "Attach an effect")
-        .on_hover_text(hint)
-        .clicked()
-    {
-        effects.picking = !effects.picking;
-    }
-    let mut remove = None;
-    let mut move_to = None;
-    for (index, effect) in effects.items.iter().enumerate() {
-        let name = effect.path.file_name().unwrap_or_default().to_string_lossy();
-        let label = |point: &Option<String>| match point {
-            Some(point) => game_name(point),
-            None => "ground".to_string(),
-        };
-        ui.push_id(index, |ui| {
-            ui.add(egui::Label::new(name.as_ref()).truncate());
-            if let Some(error) = &effect.error {
-                ui.colored_label(ORANGE, error);
-            }
-            ui.horizontal(|ui| {
-                let mut point = effect.point.clone();
-                egui::ComboBox::from_id_salt("point")
-                    .width(95.0)
-                    .selected_text(label(&point))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut point, None, "ground");
-                        for name in &summary.attachments {
-                            let value = Some(name.clone());
-                            ui.selectable_value(&mut point, value, game_name(name));
-                        }
-                    });
-                if point != effect.point {
-                    move_to = Some((index, point));
-                }
-                let target = match &effect.point {
-                    Some(point) => game_name(point),
-                    None => "origin".to_string(),
-                };
-                let code = format!(
-                    "call AddSpecialEffectTarget(\"war3mapImported\\\\{name}\", udg_unit, \"{target}\")"
-                );
-                if ui.button("JASS").on_hover_text(&code).clicked() {
-                    ui.ctx().copy_text(code);
-                }
-                if ui.button("×").on_hover_text("Remove").clicked() {
-                    remove = Some(index);
-                }
-            });
-        });
-    }
-    if let Some((index, point)) = move_to {
-        effects.move_to(index, point);
-    } else if let Some(index) = remove {
-        effects.remove(index);
-    }
-}
-
-/// สีทีม ผลตรวจ และปุ่มเตรียมไฟล์ import
-fn model_tools(ui: &mut egui::Ui, viewing: &Viewing, library: &mut Library, team: &mut ResMut<Team>) {
-    let (Some(summary), Some(path)) = (&viewing.summary, &viewing.path) else {
-        return;
-    };
-    ui.add_space(6.0);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    ui.add(egui::Label::new(RichText::new(name).size(16.0)).truncate());
-    ui.label(format!("{} vertices", summary.vertices));
-
-    if summary.uses_team_color {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
-            for (index, (name, [r, g, b])) in TEAMS.into_iter().enumerate() {
-                let selected = team.0 == index;
-                let border = if selected {
-                    egui::Stroke::new(2.0, egui::Color32::WHITE)
-                } else {
-                    egui::Stroke::NONE
-                };
-                let swatch = egui::Button::new("")
-                    .fill(egui::Color32::from_rgb(r, g, b))
-                    .stroke(border)
-                    .min_size(egui::vec2(30.0, 16.0));
-                if ui.add(swatch).on_hover_text(name).clicked() && !selected {
-                    team.0 = index;
-                }
-            }
-        });
-    } else {
-        ui.label(RichText::new("No team color in this model").weak());
-    }
-
-    if viewing.problems.is_empty() && viewing.missing.is_empty() {
-        ui.colored_label(egui::Color32::from_rgb(120, 200, 120), "No problems found");
-    }
-    for problem in &viewing.problems {
-        ui.add(egui::Label::new(RichText::new(format!("- {problem}")).color(ORANGE)).wrap());
-    }
-
-    let button = egui::Button::new("Prepare for import");
-    if ui
-        .add_enabled(!library.choosing, button)
-        .on_hover_text("Copy the model and its textures into one folder, ready for World Editor")
-        .clicked()
-    {
-        library.choose_folder(Pick::Export(path.clone()));
-    }
-    match &viewing.export {
-        Some(Ok(report)) => {
-            ui.label(format!(
-                "Saved {} files, {:.1} MB",
-                report.files,
-                report.bytes as f64 / 1_000_000.0
-            ));
-            if !report.notes.is_empty() {
-                ui.colored_label(ORANGE, format!("{} notes in READ ME FIRST.txt", report.notes.len()))
-                    .on_hover_text(report.notes.join("\n"));
-            }
-            if ui.button("Show files").clicked() {
-                show_folder(&report.folder);
-            }
-        }
-        Some(Err(error)) => {
-            ui.add(egui::Label::new(RichText::new(error).color(ORANGE)).wrap());
-        }
-        None => {}
-    }
-}
-
-fn show_folder(folder: &std::path::Path) {
-    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
-    if let Err(error) = std::process::Command::new(program).arg(folder).spawn() {
-        warn!("cannot open folder: {error}");
-    }
-}
-
-fn model_info(
-    ui: &mut egui::Ui,
-    viewing: &Viewing,
-    has_game: bool,
-    animation: &mut ModelAnimation,
+    mut egui_textures: ResMut<EguiUserTextures>,
+    assets: Res<AssetServer>,
 ) {
-    let Some(summary) = &viewing.summary else {
-        return;
-    };
-    if !viewing.missing.is_empty() {
-        let title = RichText::new(format!("Missing textures ({})", viewing.missing.len()))
-            .color(egui::Color32::from_rgb(255, 180, 80));
-        egui::CollapsingHeader::new(title)
-            .id_salt("missing")
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("missing list")
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        for name in &viewing.missing {
-                            ui.add(egui::Label::new(name).wrap());
-                        }
-                    });
-                ui.label(
-                    RichText::new(if has_game {
-                        "Put these files next to the model, then click it again."
-                    } else {
-                        "These may come from the game. Click \"Game folder\" on the left."
-                    })
-                    .weak(),
-                );
-            });
-    }
-    ui.separator();
-    ui.label(format!("{} animations", summary.animations.len()));
-
-    let count = summary.animations.len();
-    let Ok(mut animation) = animation.single_mut() else {
-        return; // กำลังโหลด
-    };
-    let mut moved = false;
-    if count > 0 && !is_typing(ui) {
-        let current = animation.sequence();
-        let (down, up) = ui.input(|input| {
-            (
-                input.key_pressed(Key::ArrowDown),
-                input.key_pressed(Key::ArrowUp),
-            )
-        });
-        if down {
-            animation.play((current + 1) % count);
-        } else if up {
-            animation.play((current + count - 1) % count);
-        }
-        moved = down || up;
-    }
-    let playing = animation.sequence();
-    egui::ScrollArea::vertical()
-        .id_salt("animation list")
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            for (index, info) in summary.animations.iter().enumerate() {
-                let mut length = RichText::new(format!("{:.2}s", info.seconds));
-                if playing != index {
-                    length = length.weak();
-                }
-                let name = format!("{index}  {}", info.name);
-                let button = egui::Button::selectable(playing == index, name)
-                    .right_text(length)
-                    .truncate()
-                    .min_size(egui::vec2(ui.available_width(), 0.0));
-                let response = ui.add(button);
-                if response.clicked() {
-                    animation.play(index);
-                }
-                if moved && playing == index {
-                    response.scroll_to_me(None);
-                }
+    let thumbnails = &mut *thumbnails;
+    let wanted = std::mem::take(&mut thumbnails.wanted);
+    if thumbnails.ready.len() > KEEP {
+        let visible: HashSet<&PathBuf> = wanted.iter().collect();
+        thumbnails.ready.retain(|path, (image, _)| {
+            let keep = visible.contains(path);
+            if !keep {
+                egui_textures.remove_image(image.id());
             }
+            keep
         });
+    }
+    for path in wanted {
+        let busy = thumbnails.slots.iter().flatten().any(|job| job.path == path);
+        if busy || thumbnails.ready.contains_key(&path) || thumbnails.failed.contains(&path) {
+            continue;
+        }
+        let free = thumbnails.slots.iter().position(Option::is_none);
+        let cache = cache_file(&path);
+        if let Some(file) = cache.as_ref().filter(|file| file.is_file()) {
+            let image: Handle<Image> = assets.load(file.clone());
+            let id = egui_textures.add_image(EguiTextureHandle::Strong(image.clone()));
+            thumbnails.ready.insert(path, (image, id));
+        } else if let Some(slot) = free {
+            let file = path.clone();
+            // อ่านไฟล์เบื้องหลัง หน้าต่างจะได้ไม่กระตุก
+            let task = AsyncComputeTaskPool::get().spawn(async move { model::load(&file).ok() });
+            thumbnails.slots[slot] = Some(Job {
+                path,
+                cache,
+                started: Instant::now(),
+                step: Step::Reading(task),
+            });
+        }
+    }
 }
 
-/// ใช้ฟอนต์ของ Windows ช่วยแสดงชื่อไฟล์ภาษาไทย จีน ญี่ปุ่น และเกาหลี
-fn add_system_fonts(ctx: &egui::Context) {
-    let folder = std::env::var_os("WINDIR").map_or_else(
-        || PathBuf::from("/usr/share/fonts"),
-        |windows| PathBuf::from(windows).join("Fonts"),
-    );
-    let mut fonts = egui::FontDefinitions::default();
-    for file in ["LeelawUI.ttf", "msyh.ttc", "YuGothM.ttc", "malgun.ttf"] {
-        if let Ok(bytes) = std::fs::read(folder.join(file)) {
-            fonts
-                .font_data
-                .insert(file.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            for family in fonts.families.values_mut() {
-                family.push(file.into());
+/// รอให้โหลดครบ จัดท่า แล้วถ่ายรูป
+pub fn work(
+    mut commands: Commands,
+    mut thumbnails: ResMut<Thumbnails>,
+    mut animations: Query<&mut Wc3Animation, With<ThumbnailModel>>,
+    mut cameras: Query<(Entity, &ThumbnailCamera, &mut Camera, &mut Transform)>,
+    assets: Res<AssetServer>,
+    mut images: ResMut<Assets<Image>>,
+    library: Res<Library>,
+    team: Res<Team>,
+) {
+    let thumbnails = &mut *thumbnails;
+    for (camera_entity, &ThumbnailCamera(slot), mut camera, mut view) in &mut cameras {
+        let Some(job) = &mut thumbnails.slots[slot] else {
+            continue;
+        };
+        let too_long = job.started.elapsed().as_secs() > 30;
+        match &mut job.step {
+            Step::Reading(task) => {
+                let Some(result) = block_on(poll_once(task)) else {
+                    continue;
+                };
+                let Some(summary) = result else {
+                    thumbnails.failed.insert(job.path.clone());
+                    thumbnails.slots[slot] = None;
+                    continue;
+                };
+                let bound = textures::bind(
+                    &job.path,
+                    &summary,
+                    *team,
+                    library.game.as_ref(),
+                    &assets,
+                    &mut images,
+                );
+                let model: Handle<Wc3ModelAsset> = assets.load(job.path.clone());
+                let root = commands
+                    .spawn((
+                        Wc3ModelInstance::new(model.clone()),
+                        bound.bindings,
+                        Transform::from_translation(place(slot)),
+                        Propagate(layer(slot)),
+                        Wc3NodeCamera(camera_entity),
+                        ThumbnailModel,
+                    ))
+                    .id();
+                let is_effect = summary.vertices < 200;
+                // เอฟเฟกต์มักเป็นแผ่นแบนบนพื้น ต้องมองจากมุมสูง
+                let height = if is_effect { 1.2 } else { 0.25 };
+                let direction = Vec3::new(1.0, -0.35, height).normalize();
+                let target = place(slot) + summary.center;
+                *view = Transform::from_translation(target + direction * summary.radius * 2.4)
+                    .looking_at(target, Vec3::Z);
+                camera.is_active = true;
+                let sequence = summary
+                    .animations
+                    .iter()
+                    .position(|a| a.name.to_lowercase().starts_with("stand"))
+                    .unwrap_or(0);
+                job.step = Step::Drawing {
+                    root,
+                    model,
+                    textures: bound.loading,
+                    sequence,
+                    posed: None,
+                    is_effect,
+                    attempts: 0,
+                    last: None,
+                    capturing: false,
+                };
+            }
+            Step::Drawing {
+                root,
+                model,
+                textures,
+                sequence,
+                posed,
+                is_effect,
+                attempts,
+                capturing,
+                ..
+            } => {
+                if too_long || matches!(assets.load_state(&*model), LoadState::Failed(_)) {
+                    commands.entity(*root).try_despawn();
+                    camera.is_active = false;
+                    thumbnails.failed.insert(job.path.clone());
+                    thumbnails.slots[slot] = None;
+                    continue;
+                }
+                if *capturing {
+                    continue;
+                }
+                let Ok(mut animation) = animations.get_mut(*root) else {
+                    continue;
+                };
+                let Some(since) = *posed else {
+                    let loaded = textures.iter().all(|texture| {
+                        matches!(
+                            assets.load_state(texture),
+                            LoadState::Loaded | LoadState::Failed(_)
+                        )
+                    });
+                    if loaded {
+                        animation.play_immediately(*sequence);
+                        *posed = Some(Instant::now());
+                    }
+                    continue;
+                };
+                // เอฟเฟกต์ต้องเล่นสักพักถึงจะเห็น
+                let wait = match (*attempts, *is_effect) {
+                    (0, true) => 400,
+                    _ => 100,
+                };
+                if since.elapsed().as_millis() < wait {
+                    continue;
+                }
+                animation.playing = false; // หยุดนิ่งไว้ จะได้เทียบภาพสองครั้งได้
+                *capturing = true;
+                commands
+                    .spawn((
+                        Screenshot::image(thumbnails.targets[slot].clone()),
+                        Shot(slot),
+                    ))
+                    .observe(finish);
             }
         }
     }
-    ctx.set_fonts(fonts);
+}
+
+/// รูปที่ถ่ายเป็นของช่องไหน
+#[derive(Component)]
+struct Shot(usize);
+
+fn finish(
+    captured: On<ScreenshotCaptured>,
+    shots: Query<&Shot>,
+    mut commands: Commands,
+    mut thumbnails: ResMut<Thumbnails>,
+    mut egui_textures: ResMut<EguiUserTextures>,
+    mut images: ResMut<Assets<Image>>,
+    mut cameras: Query<(&ThumbnailCamera, &mut Camera)>,
+) {
+    let Ok(&Shot(slot)) = shots.get(captured.entity) else {
+        return;
+    };
+    let mut image = captured.image.clone();
+    image.asset_usage = RenderAssetUsages::default();
+    let mut blank = true;
+    let mut hasher = DefaultHasher::new();
+    if let Some(data) = &mut image.data {
+        let first = [data[0], data[1], data[2]];
+        for pixel in data.chunks_exact_mut(4) {
+            blank &= pixel[..3] == first;
+            pixel[3] = 255;
+        }
+        data.hash(&mut hasher);
+    }
+    thumbnails.proven |= !blank;
+    let proven = thumbnails.proven;
+    let Some(mut job) = thumbnails.slots[slot].take() else {
+        return;
+    };
+    let Step::Drawing {
+        root,
+        posed,
+        attempts,
+        last,
+        capturing,
+        ..
+    } = &mut job.step
+    else {
+        return;
+    };
+    // โมเดลอาจขึ้นมาทีละส่วน ภาพต้องเหมือนกันสองครั้งติดถึงจะใช้ได้
+    // และถ้ายังว่าง การ์ดจออาจยังเตรียม shader ไม่เสร็จ
+    *attempts += 1;
+    let fingerprint = Some(hasher.finish());
+    let same = std::mem::replace(last, fingerprint) == fingerprint;
+    if *attempts < 8 && (!same || (blank && !proven)) {
+        *posed = Some(Instant::now());
+        *capturing = false;
+        thumbnails.slots[slot] = Some(job);
+        return;
+    }
+    commands.entity(*root).try_despawn();
+    for (camera, mut settings) in &mut cameras {
+        if camera.0 == slot {
+            settings.is_active = false;
+        }
+    }
+    if let Some(file) = job.cache.filter(|_| !blank || proven) {
+        let picture = image.clone();
+        thread::spawn(move || {
+            let Ok(picture) = picture.try_into_dynamic() else {
+                return;
+            };
+            let _ = fs::create_dir_all(file.parent().unwrap_or(Path::new("")));
+            // สลับไฟล์ตอนเขียนเสร็จ จะได้ไม่มีใครอ่านเจอไฟล์ครึ่ง ๆ
+            let temporary = file.with_extension("new.png");
+            let saved = picture
+                .save(&temporary)
+                .map_err(|error| error.to_string())
+                .and_then(|_| fs::rename(&temporary, &file).map_err(|error| error.to_string()));
+            if let Err(error) = saved {
+                warn!("cannot save thumbnail: {error}");
+            }
+        });
+    }
+    let handle = images.add(image);
+    let id = egui_textures.add_image(EguiTextureHandle::Strong(handle.clone()));
+    thumbnails.ready.insert(job.path, (handle, id));
 }

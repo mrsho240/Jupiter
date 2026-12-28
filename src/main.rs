@@ -20,15 +20,18 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::{FileDragAndDrop, PrimaryWindow};
-use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
+use bevy_egui::{
+    EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, EguiUserTextures, PrimaryEguiContext,
+};
 use bevy_wc3::{
     Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
 };
 use effects::Effects;
 use game_files::GameFiles;
-use model::ModelSummary;
+use model::{ModelFile, ModelSummary, Sort};
 use tags::Tags;
 use team_color::Team;
+use thumbnails::Thumbnails;
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -39,7 +42,10 @@ use std::{env, fs, thread};
 #[derive(Resource)]
 pub struct Library {
     pub folder: Option<PathBuf>,
-    pub models: Vec<PathBuf>,
+    pub models: Vec<ModelFile>,
+    pub sort: Sort,
+    /// โฟลเดอร์ที่เปิดล่าสุด ใหม่สุดอยู่หน้า
+    pub recent: Vec<PathBuf>,
     pub scanning: bool,
     pub choosing: bool,
     pub search: String,
@@ -53,7 +59,7 @@ pub struct Library {
 /// ผลจากงานที่ทำอยู่เบื้องหลัง (หน้าต่างจะได้ไม่ค้าง)
 enum Found {
     Chosen(Pick, Option<PathBuf>),
-    Models(PathBuf, Vec<PathBuf>),
+    Models(PathBuf, Vec<ModelFile>),
 }
 
 /// กำลังเลือกโฟลเดอร์อะไร
@@ -107,6 +113,10 @@ impl Library {
         if self.folder.as_ref() != Some(&folder) {
             self.models.clear();
             self.folder = Some(folder.clone());
+            self.recent.retain(|old| *old != folder);
+            self.recent.insert(0, folder.clone());
+            self.recent.truncate(8);
+            save_recent(&self.recent);
         }
         let sender = self.sender.clone();
         thread::spawn(move || {
@@ -134,8 +144,26 @@ pub struct Viewing {
 pub struct MainModel;
 
 /// พื้นที่ตรงกลางที่ใช้แสดง 3D (หน่วยเดียวกับตำแหน่งเมาส์)
-#[derive(Resource, Default)]
-pub struct ViewArea(pub Rect);
+#[derive(Resource)]
+pub struct ViewArea {
+    pub rect: Rect,
+    /// มีเมนูเปิดทับอยู่ อย่าเพิ่งหมุนกล้อง
+    pub blocked: bool,
+    pub floor: bool,
+    /// ขอให้จัดกล้องให้พอดีโมเดล
+    pub fit: bool,
+}
+
+impl Default for ViewArea {
+    fn default() -> Self {
+        Self {
+            rect: Rect::default(),
+            blocked: false,
+            floor: true,
+            fit: false,
+        }
+    }
+}
 
 #[derive(Message)]
 pub struct OpenModel(pub PathBuf);
@@ -162,6 +190,7 @@ fn main() {
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Jupiter".into(),
+                        resolution: (1440, 860).into(),
                         ..default()
                     }),
                     ..default()
@@ -170,10 +199,12 @@ fn main() {
             EguiPlugin::default(),
         ))
         .init_asset_loader::<node_flags::FixedModelLoader>()
-        .insert_resource(ClearColor(Color::srgb(0.13, 0.14, 0.17)))
+        .insert_resource(ClearColor(Color::srgb(0.055, 0.075, 0.11)))
         .insert_resource(Library {
             folder: None,
             models: Vec::new(),
+            sort: Sort::Name,
+            recent: load_recent(),
             scanning: false,
             choosing: false,
             search: String::new(),
@@ -207,6 +238,7 @@ fn main() {
                 thumbnails::work,
                 change_team.run_if(resource_changed::<Team>),
                 orbit_camera,
+                draw_floor,
             )
                 .chain(),
         )
@@ -216,16 +248,18 @@ fn main() {
 fn setup(
     mut commands: Commands,
     mut egui_settings: ResMut<EguiGlobalSettings>,
+    mut gizmos: ResMut<GizmoConfigStore>,
     mut library: ResMut<Library>,
     mut open: MessageWriter<OpenModel>,
 ) {
     egui_settings.auto_create_primary_context = false;
+    gizmos.config_mut::<DefaultGizmoConfigGroup>().0.line.width = 1.0;
     commands.spawn((
         DirectionalLight {
             illuminance: 5_000.0,
             ..default()
         },
-        RenderLayers::from_layers(&[0, thumbnails::LAYER]),
+        thumbnails::layers_with_main(),
         Transform::from_xyz(1.0, -1.0, 2.0).looking_at(Vec3::ZERO, Vec3::Z),
     ));
     // กล้อง 3D วาดเฉพาะพื้นที่ตรงกลาง
@@ -287,6 +321,8 @@ fn receive_background_work(
     mut library: ResMut<Library>,
     mut viewing: ResMut<Viewing>,
     mut open: MessageWriter<OpenModel>,
+    mut pictures: ResMut<Thumbnails>,
+    mut egui_textures: ResMut<EguiUserTextures>,
 ) {
     let found: Vec<Found> = library.receiver.lock().unwrap().try_iter().collect();
     for item in found {
@@ -307,6 +343,7 @@ fn receive_background_work(
                         library.open_game(&folder);
                         if library.game_error.is_none() {
                             save_folder(GAME_FOLDER, &folder);
+                            pictures.redo(&mut egui_textures);
                             // เปิดโมเดลเดิมซ้ำ เพื่อใส่ texture ที่เพิ่งหาเจอ
                             if let Some(path) = &viewing.path {
                                 open.write(OpenModel(path.clone()));
@@ -316,7 +353,8 @@ fn receive_background_work(
                 }
             }
             // ถ้าเปลี่ยนโฟลเดอร์ไปแล้วระหว่างค้นหา ให้ทิ้งผลเก่า
-            Found::Models(folder, models) if library.folder.as_ref() == Some(&folder) => {
+            Found::Models(folder, mut models) if library.folder.as_ref() == Some(&folder) => {
+                library.sort.apply(&mut models);
                 library.models = models;
                 library.scanning = false;
             }
@@ -420,11 +458,37 @@ fn check_load_error(assets: Res<AssetServer>, mut viewing: ResMut<Viewing>) {
     }
 }
 
+/// ตารางพื้นใต้โมเดล ขนาดช่องปรับตามขนาดโมเดล
+fn draw_floor(area: Res<ViewArea>, viewing: Res<Viewing>, mut gizmos: Gizmos) {
+    let Some(summary) = &viewing.summary else {
+        return;
+    };
+    if !area.floor {
+        return;
+    }
+    const HALF: i32 = 10;
+    // ช่องละ 1, 2, 4, 8... หน่วย
+    let cell = 2f32.powf((summary.radius / 6.0).log2().round());
+    let edge = HALF as f32 * cell;
+    for i in -HALF..=HALF {
+        let at = i as f32 * cell;
+        let color = if i == 0 {
+            Color::srgba(0.55, 0.65, 0.85, 0.55)
+        } else {
+            Color::srgba(0.55, 0.65, 0.85, 0.2)
+        };
+        gizmos.line(Vec3::new(at, -edge, 0.0), Vec3::new(at, edge, 0.0), color);
+        gizmos.line(Vec3::new(-edge, at, 0.0), Vec3::new(edge, at, 0.0), color);
+    }
+}
+
 fn orbit_camera(
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
-    area: Res<ViewArea>,
+    mut area: ResMut<ViewArea>,
+    viewing: Res<Viewing>,
+    keys: Res<ButtonInput<KeyCode>>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&mut Transform, &mut OrbitCamera)>,
     mut dragging: Local<bool>,
@@ -432,16 +496,26 @@ fn orbit_camera(
     let (mut transform, mut orbit) = camera.into_inner();
     let inside = window
         .cursor_position()
-        .is_some_and(|cursor| area.0.contains(cursor));
+        .is_some_and(|cursor| area.rect.contains(cursor) && !area.blocked);
     // ต้องเริ่มลากจากพื้นที่ 3D เท่านั้น ลากบนรายชื่อกล้องจะไม่ขยับ
     if buttons.any_just_pressed([MouseButton::Left, MouseButton::Right]) {
         *dragging = inside;
     }
+    if std::mem::take(&mut area.fit)
+        && let Some(summary) = &viewing.summary
+    {
+        orbit.target = summary.center;
+        orbit.distance = summary.radius * 3.0;
+        orbit.yaw = FRAC_PI_2;
+        orbit.pitch = 0.25;
+    }
     let delta = motion.delta;
-    if *dragging && buttons.pressed(MouseButton::Left) {
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let pan = buttons.pressed(MouseButton::Right) || (shift && buttons.pressed(MouseButton::Left));
+    if *dragging && buttons.pressed(MouseButton::Left) && !pan {
         orbit.yaw -= delta.x * 0.005;
         orbit.pitch = (orbit.pitch + delta.y * 0.005).clamp(-FRAC_PI_2 + 0.01, FRAC_PI_2 - 0.01);
-    } else if *dragging && buttons.pressed(MouseButton::Right) {
+    } else if *dragging && pan {
         let scale = orbit.distance * 0.0015;
         orbit.target += transform.rotation * Vec3::new(-delta.x * scale, delta.y * scale, 0.0);
     }
@@ -462,8 +536,30 @@ fn orbit_camera(
 
 // ---------- จำโฟลเดอร์ที่เลือกไว้ ----------
 
-const MODEL_FOLDER: &str = "last_folder.txt";
+pub const MODEL_FOLDER: &str = "last_folder.txt";
 const GAME_FOLDER: &str = "game_folder.txt";
+const RECENT_FOLDERS: &str = "recent_folders.txt";
+
+fn load_recent() -> Vec<PathBuf> {
+    settings_file(RECENT_FOLDERS)
+        .and_then(|file| fs::read_to_string(file).ok())
+        .map(|text| text.lines().map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+fn save_recent(folders: &[PathBuf]) {
+    let Some(file) = settings_file(RECENT_FOLDERS) else {
+        return;
+    };
+    let lines: Vec<_> = folders.iter().map(|f| f.to_string_lossy()).collect();
+    let saved = file
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|_| fs::write(&file, lines.join("\n")));
+    if let Err(error) = saved {
+        warn!("cannot save recent folders: {error}");
+    }
+}
 
 pub fn settings_file(name: &str) -> Option<PathBuf> {
     let base = env::var_os("APPDATA")
@@ -477,7 +573,7 @@ fn load_folder(name: &str) -> Option<PathBuf> {
     folder.is_dir().then_some(folder)
 }
 
-fn save_folder(name: &str, folder: &Path) {
+pub fn save_folder(name: &str, folder: &Path) {
     let Some(file) = settings_file(name) else {
         return;
     };

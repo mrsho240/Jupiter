@@ -1,15 +1,22 @@
 //! อ่านข้อมูลจากไฟล์โมเดล และหาไฟล์โมเดล/texture ในโฟลเดอร์
 
 use bevy::math::Vec3;
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use wc3::model::materials::LayerFilterMode;
 use wc3::model::mdl::Read as _;
 use wc3::model::{visit_model, DynamicModel, Model, ModelVersion};
 
 pub struct ModelSummary {
+    pub name: String,
+    pub polygons: usize,
+    pub geosets: Vec<GeosetInfo>,
+    /// จำนวนส่วนประกอบอื่น ๆ (ชื่อ, จำนวน) สำหรับแสดงผล
+    pub counts: Vec<(&'static str, usize)>,
     /// เวอร์ชันของไฟล์ (800 = เกมรุ่นเก่า, 900 ขึ้นไป = Reforged)
     pub version: u32,
     pub uses_team_color: bool,
@@ -23,6 +30,12 @@ pub struct ModelSummary {
     pub attachments: Vec<String>,
     /// ไฟล์โมเดลอื่นที่โมเดลนี้เรียกใช้
     pub other_models: Vec<String>,
+}
+
+pub struct GeosetInfo {
+    pub vertices: usize,
+    pub polygons: usize,
+    pub material: u32,
 }
 
 pub struct AnimationInfo {
@@ -76,7 +89,33 @@ fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
         .filter_map(|layer| layer.texture_id.value().copied())
         .collect();
     let is_team = |id: u32| id == 1 || id == 2;
+    let geosets: Vec<GeosetInfo> = model
+        .geosets()
+        .iter()
+        .map(|g| GeosetInfo {
+            vertices: g.vertices().len(),
+            polygons: g.face_indices().len() / 3,
+            material: g.material_id,
+        })
+        .collect();
     ModelSummary {
+        name: model
+            .model_info()
+            .map(|info| info.name.text().to_string())
+            .unwrap_or_default(),
+        polygons: geosets.iter().map(|g| g.polygons).sum(),
+        counts: vec![
+            ("Nodes", model.nodes().len()),
+            ("Materials", model.materials().len()),
+            (
+                "Particle emitters",
+                model.particle_emitters().len() + model.particle_emitters2().len(),
+            ),
+            ("Ribbon emitters", model.ribbon_emitters().len()),
+            ("Collision shapes", model.collision_shapes().len()),
+            ("Cameras", model.cameras().len()),
+        ],
+        geosets,
         version: model.version(),
         uses_team_color: model.textures().iter().any(|t| is_team(t.replaceable_id))
             || model
@@ -225,7 +264,7 @@ pub fn is_model(path: &Path) -> bool {
 }
 
 /// หาโมเดลทั้งหมดในโฟลเดอร์ รวมโฟลเดอร์ย่อย
-pub fn find_models(root: &Path) -> Vec<PathBuf> {
+pub fn find_models(root: &Path) -> Vec<ModelFile> {
     let mut found = Vec::new();
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -237,11 +276,57 @@ pub fn find_models(root: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => folders.push(path),
-                Ok(_) if is_model(&path) => found.push(path),
+                Ok(_) if is_model(&path) => {
+                    let details = entry.metadata().ok();
+                    found.push(ModelFile {
+                        size: details.as_ref().map_or(0, |d| d.len()),
+                        modified: details
+                            .and_then(|d| d.modified().ok())
+                            .unwrap_or(SystemTime::UNIX_EPOCH),
+                        path,
+                    });
+                }
                 _ => {}
             }
         }
     }
-    found.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
     found
+}
+
+pub struct ModelFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: SystemTime,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sort {
+    Name,
+    Folder,
+    Newest,
+    Largest,
+}
+
+impl Sort {
+    pub const ALL: [(Self, &str); 4] = [
+        (Self::Name, "Name A-Z"),
+        (Self::Folder, "Folder"),
+        (Self::Newest, "Newest first"),
+        (Self::Largest, "Largest first"),
+    ];
+
+    pub fn apply(self, models: &mut [ModelFile]) {
+        let name = |m: &ModelFile| {
+            let name = m.path.file_name().unwrap_or_default();
+            name.to_string_lossy().to_lowercase()
+        };
+        // เรียงตามที่อยู่ก่อน ตัวที่เท่ากันจะได้อยู่ลำดับเดิมเสมอ
+        models.sort_by_cached_key(|m| m.path.to_string_lossy().to_lowercase());
+        match self {
+            Self::Name => models.sort_by_cached_key(name),
+            Self::Folder => {}
+            Self::Newest => models.sort_by_key(|m| Reverse(m.modified)),
+            Self::Largest => models.sort_by_key(|m| Reverse(m.size)),
+        }
+    }
 }

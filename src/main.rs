@@ -1,10 +1,12 @@
 // ตอน build --release จะไม่มีหน้าต่างดำโผล่มาด้วย
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod export;
 mod game_files;
 mod model;
 mod node_flags;
 mod playback;
+mod team_color;
 mod ui;
 
 use bevy::asset::{LoadState, RenderAssetUsages, UnapprovedPathMode};
@@ -24,6 +26,7 @@ use bevy_wc3::{
 };
 use game_files::{GameFiles, Pixels};
 use model::{ModelSummary, TextureRef};
+use team_color::Team;
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -52,10 +55,12 @@ enum Found {
 }
 
 /// กำลังเลือกโฟลเดอร์อะไร
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Pick {
     Models,
     Game,
+    /// ที่เก็บไฟล์สำหรับ import ของโมเดลนี้
+    Export(PathBuf),
 }
 
 impl Library {
@@ -65,11 +70,15 @@ impl Library {
         }
         self.choosing = true;
         let sender = self.sender.clone();
-        let (title, start) = match pick {
+        let (title, start) = match &pick {
             Pick::Models => ("Choose a model folder", self.folder.clone()),
             Pick::Game => (
                 "Choose the Warcraft III folder (with war3.mpq)",
                 self.game.as_ref().map(|game| game.folder.clone()),
+            ),
+            Pick::Export(model) => (
+                "Choose where to save the import folder",
+                model.parent().map(Path::to_path_buf),
             ),
         };
         thread::spawn(move || {
@@ -112,6 +121,9 @@ pub struct Viewing {
     pub summary: Option<ModelSummary>,
     pub missing: Vec<String>,
     pub error: Option<String>,
+    pub problems: Vec<String>,
+    /// ผลของการเตรียมไฟล์ import ครั้งล่าสุด
+    pub export: Option<Result<export::Report, String>>,
     handle: Option<Handle<Wc3ModelAsset>>,
 }
 
@@ -167,6 +179,7 @@ fn main() {
         .init_resource::<Viewing>()
         .init_resource::<ViewArea>()
         .init_resource::<playback::Playback>()
+        .init_resource::<Team>()
         .add_message::<OpenModel>()
         .add_systems(Startup, setup)
         .add_systems(EguiPrimaryContextPass, ui::draw)
@@ -178,6 +191,7 @@ fn main() {
                 open_model,
                 check_load_error,
                 playback::apply,
+                change_team.run_if(resource_changed::<Team>),
                 orbit_camera,
             )
                 .chain(),
@@ -256,7 +270,7 @@ fn open_path(path: PathBuf, library: &mut Library, open: &mut MessageWriter<Open
 
 fn receive_background_work(
     mut library: ResMut<Library>,
-    viewing: Res<Viewing>,
+    mut viewing: ResMut<Viewing>,
     mut open: MessageWriter<OpenModel>,
 ) {
     let found: Vec<Found> = library.receiver.lock().unwrap().try_iter().collect();
@@ -266,6 +280,10 @@ fn receive_background_work(
                 library.choosing = false;
                 let Some(folder) = folder else { continue };
                 match pick {
+                    Pick::Export(model) => {
+                        viewing.export =
+                            Some(export::prepare(&model, &folder, library.game.as_ref()));
+                    }
                     Pick::Models => {
                         save_folder(MODEL_FOLDER, &folder);
                         library.open_folder(folder);
@@ -311,6 +329,7 @@ fn open_model(
     mut images: ResMut<Assets<Image>>,
     mut viewing: ResMut<Viewing>,
     library: Res<Library>,
+    team: Res<Team>,
     old: Query<Entity, With<Wc3ModelInstance>>,
     mut camera: Single<&mut OrbitCamera>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
@@ -337,16 +356,8 @@ fn open_model(
 
     let game_texture = |name: &str| library.game.as_ref()?.texture(name);
 
-    // 1 = team color, 2 = team glow (ถ้ายังไม่ได้เลือกโฟลเดอร์เกม ใช้สีแดงแทน)
     let mut bindings = Wc3TextureBindings::default();
-    for (id, name, fallback) in [
-        (1, "TeamColor", [255, 3, 3, 255]),
-        (2, "TeamGlow", [60, 0, 0, 255]),
-    ] {
-        let image = game_texture(&format!("ReplaceableTextures\\{name}\\{name}00.blp"))
-            .map_or_else(|| solid_color(fallback), to_image);
-        bindings.set_replaceable(id, images.add(image));
-    }
+    team_color::bind(&mut bindings, *team, library.game.as_ref(), &mut images);
     let folder = path.parent().unwrap_or(Path::new(""));
     for texture in &summary.textures {
         let sampler = sampler(texture);
@@ -384,7 +395,19 @@ fn open_model(
     camera.target = summary.center;
     camera.distance = summary.radius * 3.0;
     camera.min_distance = summary.radius * 0.1;
+    viewing.problems = model::problems(&summary, folder);
     viewing.summary = Some(summary);
+}
+
+fn change_team(
+    team: Res<Team>,
+    library: Res<Library>,
+    mut images: ResMut<Assets<Image>>,
+    mut models: Query<&mut Wc3TextureBindings>,
+) {
+    for mut bindings in &mut models {
+        team_color::bind(&mut bindings, *team, library.game.as_ref(), &mut images);
+    }
 }
 
 fn check_load_error(assets: Res<AssetServer>, mut viewing: ResMut<Viewing>) {

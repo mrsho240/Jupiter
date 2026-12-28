@@ -1,6 +1,7 @@
 //! ปุ่ม รายชื่อโมเดล และรายชื่อ animation
 
 use crate::playback::{self, ModelAnimation, Playback};
+use crate::team_color::{Team, TEAMS};
 use crate::{Library, OpenModel, OrbitCamera, Pick, ViewArea, Viewing};
 use bevy::camera::Viewport;
 use bevy::prelude::*;
@@ -24,6 +25,7 @@ pub fn draw(
     mut open: MessageWriter<OpenModel>,
     mut animation: ModelAnimation,
     mut playback: ResMut<Playback>,
+    mut team: ResMut<Team>,
     mut area: ResMut<ViewArea>,
     mut camera: Single<&mut Camera, With<OrbitCamera>>,
     window: Single<&Window, With<PrimaryWindow>>,
@@ -72,6 +74,7 @@ pub fn draw(
         egui::Panel::right("animations")
             .default_size(230.0)
             .show(&mut root, |ui| {
+                model_tools(ui, &viewing, &mut library, &mut team);
                 model_info(ui, &viewing, library.game.is_some(), &mut animation)
             });
     }
@@ -234,6 +237,84 @@ fn model_list(
     });
 }
 
+/// สีทีม ผลตรวจ และปุ่มเตรียมไฟล์ import
+fn model_tools(ui: &mut egui::Ui, viewing: &Viewing, library: &mut Library, team: &mut ResMut<Team>) {
+    let (Some(summary), Some(path)) = (&viewing.summary, &viewing.path) else {
+        return;
+    };
+    ui.add_space(6.0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    ui.add(egui::Label::new(RichText::new(name).size(16.0)).truncate());
+    ui.label(format!("{} vertices", summary.vertices));
+
+    if summary.uses_team_color {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+            for (index, (name, [r, g, b])) in TEAMS.into_iter().enumerate() {
+                let selected = team.0 == index;
+                let border = if selected {
+                    egui::Stroke::new(2.0, egui::Color32::WHITE)
+                } else {
+                    egui::Stroke::NONE
+                };
+                let swatch = egui::Button::new("")
+                    .fill(egui::Color32::from_rgb(r, g, b))
+                    .stroke(border)
+                    .min_size(egui::vec2(30.0, 16.0));
+                if ui.add(swatch).on_hover_text(name).clicked() && !selected {
+                    team.0 = index;
+                }
+            }
+        });
+    } else {
+        ui.label(RichText::new("No team color in this model").weak());
+    }
+
+    let orange = egui::Color32::from_rgb(255, 180, 80);
+    if viewing.problems.is_empty() && viewing.missing.is_empty() {
+        ui.colored_label(egui::Color32::from_rgb(120, 200, 120), "No problems found");
+    }
+    for problem in &viewing.problems {
+        ui.add(egui::Label::new(RichText::new(format!("- {problem}")).color(orange)).wrap());
+    }
+
+    let button = egui::Button::new("Prepare for import");
+    if ui
+        .add_enabled(!library.choosing, button)
+        .on_hover_text("Copy the model and its textures into one folder, ready for World Editor")
+        .clicked()
+    {
+        library.choose_folder(Pick::Export(path.clone()));
+    }
+    match &viewing.export {
+        Some(Ok(report)) => {
+            ui.label(format!(
+                "Saved {} files, {:.1} MB",
+                report.files,
+                report.bytes as f64 / 1_000_000.0
+            ));
+            if !report.notes.is_empty() {
+                ui.colored_label(orange, format!("{} notes in READ ME FIRST.txt", report.notes.len()))
+                    .on_hover_text(report.notes.join("\n"));
+            }
+            if ui.button("Show files").clicked() {
+                show_folder(&report.folder);
+            }
+        }
+        Some(Err(error)) => {
+            ui.add(egui::Label::new(RichText::new(error).color(orange)).wrap());
+        }
+        None => {}
+    }
+}
+
+fn show_folder(folder: &std::path::Path) {
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    if let Err(error) = std::process::Command::new(program).arg(folder).spawn() {
+        warn!("cannot open folder: {error}");
+    }
+}
+
 fn model_info(
     ui: &mut egui::Ui,
     viewing: &Viewing,
@@ -243,12 +324,6 @@ fn model_info(
     let Some(summary) = &viewing.summary else {
         return;
     };
-    ui.add_space(6.0);
-    if let Some(name) = viewing.path.as_ref().and_then(|path| path.file_name()) {
-        ui.add(egui::Label::new(RichText::new(name.to_string_lossy()).size(16.0)).truncate());
-    }
-    ui.label(format!("{} vertices", summary.vertices));
-
     if !viewing.missing.is_empty() {
         let title = RichText::new(format!("Missing textures ({})", viewing.missing.len()))
             .color(egui::Color32::from_rgb(255, 180, 80));

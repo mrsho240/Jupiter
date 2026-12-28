@@ -10,6 +10,9 @@ use wc3::model::mdl::Read as _;
 use wc3::model::{visit_model, DynamicModel, Model, ModelVersion};
 
 pub struct ModelSummary {
+    /// เวอร์ชันของไฟล์ (800 = เกมรุ่นเก่า, 900 ขึ้นไป = Reforged)
+    pub version: u32,
+    pub uses_team_color: bool,
     pub vertices: usize,
     pub center: Vec3,
     pub radius: f32,
@@ -68,7 +71,14 @@ fn summarize<V: ModelVersion>(model: &Model<V>) -> ModelSummary {
         })
         .filter_map(|layer| layer.texture_id.value().copied())
         .collect();
+    let is_team = |id: u32| id == 1 || id == 2;
     ModelSummary {
+        version: model.version(),
+        uses_team_color: model.textures().iter().any(|t| is_team(t.replaceable_id))
+            || model
+                .particle_emitters2()
+                .iter()
+                .any(|e| is_team(e.replaceable_id)),
         vertices: vertices.len(),
         center,
         radius,
@@ -137,6 +147,56 @@ pub fn find_texture(folder: &Path, name: &str) -> Option<PathBuf> {
     }
     None
 }
+
+/// เกมรุ่นเก่าอ่านได้แค่ .blp กับ .tga
+pub fn works_in_game(texture: &Path) -> bool {
+    texture
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("blp") || e.eq_ignore_ascii_case("tga"))
+}
+
+/// ตรวจเรื่องที่มักเป็นปัญหาตอนเอาโมเดลไปใช้ในแมพ (texture ที่หายแสดงแยกต่างหาก)
+pub fn problems(summary: &ModelSummary, folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    if summary.version > 800 {
+        found.push(format!(
+            "Reforged file format (version {}): will not open in 1.26 to 1.28",
+            summary.version
+        ));
+    }
+    for name in ["Stand", "Death"] {
+        let has = summary.animations.iter().any(|a| {
+            a.name
+                .split(|c: char| !c.is_alphabetic())
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case(name))
+        });
+        if !has {
+            found.push(match name {
+                "Stand" => "No \"Stand\" animation: a unit may freeze or play the wrong one".into(),
+                _ => "No \"Death\" animation: a unit or effect may vanish suddenly".into(),
+            });
+        }
+    }
+    if summary.vertices > HEAVY {
+        found.push(format!(
+            "{} vertices is heavy: avoid many copies on screen",
+            summary.vertices
+        ));
+    }
+    for texture in &summary.textures {
+        if let Some(file) = find_texture(folder, &texture.path)
+            && !works_in_game(&file)
+        {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            found.push(format!("{name}: the game only reads .blp and .tga"));
+        }
+    }
+    found
+}
+
+/// เกณฑ์คร่าว ๆ ฮีโร่ดั้งเดิมของเกมมักมีไม่กี่พัน vertex
+const HEAVY: usize = 10_000;
 
 pub fn is_model(path: &Path) -> bool {
     path.extension()

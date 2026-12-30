@@ -1,7 +1,7 @@
 //! ลดการใช้ CPU และการ์ดจอ: วาดภาพใหม่ถี่เฉพาะตอนที่มีอะไรขยับ
 
 use crate::playback::ModelAnimation;
-use crate::thumbnails::Thumbnails;
+use crate::cards::Cards;
 use crate::{Library, OrbitCamera, Viewing};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::platform::time::Instant;
@@ -19,7 +19,7 @@ pub fn update(
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     library: Res<Library>,
-    thumbnails: Res<Thumbnails>,
+    cards: Res<Cards>,
     viewing: Res<Viewing>,
     animation: ModelAnimation,
     camera: Single<&Camera, With<OrbitCamera>>,
@@ -30,7 +30,7 @@ pub fn update(
         || buttons.get_pressed().len() > 0;
     let loading = viewing.path.is_some() && viewing.error.is_none() && animation.is_empty();
     let playing = camera.is_active && animation.iter().any(|animation| animation.playing);
-    let working = library.scanning || library.choosing || thumbnails.busy();
+    let working = library.scanning || library.choosing || cards.busy();
     if input || loading || playing || working {
         *last_active = Some(Instant::now());
     }

@@ -1,11 +1,11 @@
 //! หน้าจอมีสองหน้า: Library (คลังรูป เป็นหน้าแรก) และ Viewer (ดูโมเดล)
 
+use crate::cards::{Cards, PAGE_SIZES};
 use crate::effects::{game_name, Effects};
 use crate::model::Sort;
 use crate::playback::{self, ModelAnimation, Playback};
 use crate::tags::Tags;
 use crate::team_color::{Team, TEAMS};
-use crate::thumbnails::Thumbnails;
 use crate::{is_light, Library, OpenModel, OrbitCamera, Pick, ViewArea, Viewing};
 use bevy::camera::Viewport;
 use bevy::prelude::*;
@@ -69,6 +69,9 @@ pub struct State {
     /// โมเดลล่าสุดที่เห็น ใช้ดูว่ามีการเปิดตัวใหม่
     seen: Option<PathBuf>,
     last_animation: usize,
+    page: usize,
+    /// เลขหน้าควรพาไปหาโมเดลที่เพิ่งดู
+    find_page: bool,
 }
 
 impl Default for State {
@@ -81,6 +84,8 @@ impl Default for State {
             card: 170.0,
             seen: None,
             last_animation: 0,
+            page: 0,
+            find_page: false,
         }
     }
 }
@@ -144,7 +149,7 @@ pub fn draw(
     mut team: ResMut<Team>,
     mut tags: ResMut<Tags>,
     mut effects: ResMut<Effects>,
-    mut thumbnails: ResMut<Thumbnails>,
+    mut cards: ResMut<Cards>,
     mut area: ResMut<ViewArea>,
     mut camera: Single<&mut Camera, With<OrbitCamera>>,
     window: Single<&Window, With<PrimaryWindow>>,
@@ -195,13 +200,14 @@ pub fn draw(
             &viewing,
             &mut tags,
             &mut effects,
-            &mut thumbnails,
+            &mut cards,
             &mut open,
         );
         return Ok(());
     }
 
     // ---------- หน้าดูโมเดล ----------
+    state.find_page = true;
     let shown = shown_models(&library, &tags);
     let current = shown
         .iter()
@@ -581,7 +587,7 @@ fn library_screen(
     viewing: &Viewing,
     tags: &mut Tags,
     effects: &mut Effects,
-    thumbnails: &mut Thumbnails,
+    cards: &mut Cards,
     open: &mut MessageWriter<OpenModel>,
 ) {
     egui::Panel::top("library bar")
@@ -655,7 +661,7 @@ fn library_screen(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().slider_width = 110.0;
                         ui.add(egui::Slider::new(&mut state.card, 110.0..=260.0).show_value(false))
-                            .on_hover_text("Picture size");
+                            .on_hover_text("Card size");
                         ui.weak("Size");
                         ui.add_space(8.0);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -676,6 +682,21 @@ fn library_screen(
                 });
             });
     }
+
+    let pages = shown.len().div_ceil(cards.page_size).max(1);
+    if std::mem::take(&mut state.find_page)
+        && let Some(index) = shown
+            .iter()
+            .position(|(path, _)| Some(path) == viewing.path.as_ref())
+    {
+        state.page = index / cards.page_size;
+    }
+    state.page = state.page.min(pages - 1);
+    if !shown.is_empty() {
+        page_bar(root, state, cards, shown.len(), pages);
+    }
+    let first = state.page * cards.page_size;
+    let page = &shown[first..shown.len().min(first + cards.page_size)];
 
     let rest = root.available_rect_before_wrap();
     root.painter().rect_filled(rest, 0.0, BASE);
@@ -698,7 +719,7 @@ fn library_screen(
             }
             return;
         }
-        if let Some(path) = gallery(ui, &shown, state.card, viewing, tags, thumbnails) {
+        if let Some(path) = gallery(ui, page, state, viewing, tags, cards) {
             if effects.picking {
                 let points = viewing.summary.as_ref().map_or(&[][..], |s| &s.attachments);
                 effects.add(path, points);
@@ -708,6 +729,69 @@ fn library_screen(
             state.screen = Screen::Viewer;
         }
     });
+}
+
+/// แถบเลือกหน้าด้านล่าง
+fn page_bar(root: &mut egui::Ui, state: &mut State, cards: &mut Cards, models: usize, pages: usize) {
+    if !is_typing(root) {
+        let (left, right) = root.input(|input| {
+            (
+                input.key_pressed(Key::ArrowLeft) || input.key_pressed(Key::PageUp),
+                input.key_pressed(Key::ArrowRight) || input.key_pressed(Key::PageDown),
+            )
+        });
+        if left {
+            state.page = state.page.saturating_sub(1);
+        } else if right {
+            state.page = (state.page + 1).min(pages - 1);
+        }
+    }
+    egui::Panel::bottom("pages")
+        .exact_size(48.0)
+        .resizable(false)
+        .frame(bar(PANEL, 16, 9))
+        .show(root, |ui| {
+            ui.columns(3, |columns| {
+                let first = state.page * cards.page_size;
+                let last = models.min(first + cards.page_size);
+                columns[0].horizontal_centered(|ui| {
+                    ui.weak(format!("{} - {last} of {models}", first + 1));
+                });
+                columns[1].horizontal_centered(|ui| {
+                    const BUTTON: egui::Vec2 = egui::vec2(40.0, 28.0);
+                    const LABEL: f32 = 110.0;
+                    let total = BUTTON.x * 4.0 + LABEL + ui.spacing().item_spacing.x * 4.0;
+                    ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
+                    let page = state.page;
+                    let mut go = |ui: &mut egui::Ui, icon, hint, enabled, target| {
+                        let button = egui::Button::new(icon).min_size(BUTTON);
+                        if ui.add_enabled(enabled, button).on_hover_text(hint).clicked() {
+                            state.page = target;
+                        }
+                    };
+                    let back = page > 0;
+                    let forward = page + 1 < pages;
+                    go(ui, "⏮", "First page", back, 0);
+                    go(ui, "◀", "Previous page (Left)", back, page.saturating_sub(1));
+                    let text = format!("Page {} of {pages}", page + 1);
+                    ui.add_sized([LABEL, 28.0], egui::Label::new(text));
+                    go(ui, "▶", "Next page (Right)", forward, page + 1);
+                    go(ui, "⏭", "Last page", forward, pages - 1);
+                });
+                let right = Layout::right_to_left(Align::Center);
+                columns[2].with_layout(right, |ui| {
+                    for size in PAGE_SIZES.into_iter().rev() {
+                        if chip(ui, cards.page_size == size, &size.to_string()) {
+                            // อยู่หน้าที่มีโมเดลแรกตัวเดิม
+                            state.page = state.page * cards.page_size / size;
+                            cards.set_page_size(size);
+                        }
+                    }
+                    ui.weak("Per page")
+                        .on_hover_text("Show fewer models if your computer feels slow");
+                });
+            });
+        });
 }
 
 fn welcome(ui: &mut egui::Ui, library: &mut Library) {
@@ -802,29 +886,30 @@ fn game_button(ui: &mut egui::Ui, library: &mut Library) {
 /// การ์ดรูปโมเดลเต็มหน้า
 fn gallery(
     ui: &mut egui::Ui,
-    shown: &[(PathBuf, String)],
-    card: f32,
+    page: &[(PathBuf, String)],
+    state: &State,
     viewing: &Viewing,
     tags: &mut Tags,
-    thumbnails: &mut Thumbnails,
+    cards: &mut Cards,
 ) -> Option<PathBuf> {
     const NAME: f32 = 30.0;
     const GAP: f32 = 12.0;
     ui.spacing_mut().item_spacing = egui::Vec2::splat(GAP);
     let width = ui.available_width() - 14.0; // เว้นให้แถบเลื่อน
-    let columns = ((width + GAP) / (card + GAP)).floor().max(1.0);
+    let columns = ((width + GAP) / (state.card + GAP)).floor().max(1.0);
     // ยืดการ์ดให้เต็มความกว้างพอดี
     let side = (width + GAP) / columns - GAP;
     let columns = columns as usize;
     let mut picked = None;
+    cards.page = page.iter().map(|(path, _)| path.clone()).collect();
     egui::ScrollArea::vertical()
-        .id_salt("gallery")
+        .id_salt(("gallery", state.page))
         .auto_shrink(false)
-        // วาดเฉพาะแถวที่มองเห็น มีเป็นหมื่นโมเดลก็ไม่ช้า
-        .show_rows(ui, side + NAME, shown.len().div_ceil(columns), |ui, rows| {
+        // วาดเฉพาะแถวที่มองเห็น ใบที่เลื่อนพ้นจอจะหยุดเล่น
+        .show_rows(ui, side + NAME, page.len().div_ceil(columns), |ui, rows| {
             for row in rows {
                 ui.horizontal(|ui| {
-                    for (path, relative) in shown.iter().skip(row * columns).take(columns) {
+                    for (path, relative) in page.iter().skip(row * columns).take(columns) {
                         let size = egui::vec2(side, side + NAME);
                         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
                         let hovered = ui.rect_contains_pointer(rect);
@@ -832,7 +917,7 @@ fn gallery(
                         ui.painter()
                             .rect_filled(rect, 8.0, if hovered { FIELD } else { PANEL });
                         let image = egui::Rect::from_min_size(rect.min, egui::Vec2::splat(side));
-                        paint_picture(ui, image.shrink(4.0), path, thumbnails);
+                        paint_picture(ui, image.shrink(4.0), path, cards);
                         let border = if selected {
                             Stroke::new(2.0, ACCENT)
                         } else if hovered {
@@ -890,24 +975,22 @@ fn paint_picture(
     ui: &egui::Ui,
     rect: egui::Rect,
     path: &Path,
-    thumbnails: &mut Thumbnails,
+    cards: &mut Cards,
 ) {
-    thumbnails.wanted.push(path.to_path_buf());
-    if let Some(id) = thumbnails.get(path) {
+    cards.visible.insert(path.to_path_buf());
+    if let Some(id) = cards.picture(path) {
         let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         ui.painter().image(id, rect, whole, Color32::WHITE);
         return;
     }
-    ui.painter().rect_filled(rect, 5.0, FIELD);
-    if thumbnails.failed(path) {
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "?",
-            egui::FontId::proportional(20.0),
-            ui.visuals().weak_text_color(),
-        );
-    }
+    let text = if cards.failed(path) { "Cannot open" } else { "Loading..." };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(13.0),
+        ui.visuals().weak_text_color(),
+    );
 }
 
 // ---------- รายละเอียดของโมเดล ----------

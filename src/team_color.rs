@@ -1,7 +1,8 @@
 //! สีทีมของผู้เล่น 12 คน
 
 use crate::game_files::GameFiles;
-use crate::textures::{solid_color, to_image};
+use crate::textures::{game_image, solid_color};
+use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy_wc3::Wc3TextureBindings;
 
@@ -38,9 +39,8 @@ pub fn bind(
         (2, "TeamGlow", [r / 4, g / 4, b / 4, 255]),
     ] {
         let path = format!("ReplaceableTextures\\{name}\\{name}{:02}.blp", team.0);
-        let image = game
-            .and_then(|game| game.texture(&path))
-            .map_or_else(|| solid_color(fallback), to_image);
-        bindings.set_replaceable(id, images.add(image));
+        let image = game_image(&path, (false, false), ImageSampler::Default, game, images)
+            .unwrap_or_else(|| images.add(solid_color(fallback)));
+        bindings.set_replaceable(id, image);
     }
 }

@@ -1,5 +1,7 @@
 //! อ่าน texture ที่มากับตัวเกมจากไฟล์ .mpq (Warcraft III 1.29 ลงไป)
 
+use bevy::prelude::{Handle, Image};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,8 @@ const ORDER: [&str; 5] = [
 pub struct GameFiles {
     pub folder: PathBuf,
     archives: Mutex<Vec<Archive<BufReader<File>>>>,
+    /// ภาพที่ถอดแล้ว โมเดลหลายตัวใช้ภาพเดียวกันจะได้ไม่ต้องถอดซ้ำ
+    pub images: Mutex<HashMap<(String, bool, bool), Option<Handle<Image>>>>,
 }
 
 /// ภาพ RGBA ที่ถอดแล้ว
@@ -58,6 +62,7 @@ impl GameFiles {
         Ok(Self {
             folder: folder.to_path_buf(),
             archives: Mutex::new(archives),
+            images: Mutex::default(),
         })
     }
 

@@ -1,7 +1,7 @@
 //! แถบเวลา: หยุด เลื่อนทีละเฟรม ปรับความเร็ว และคัดลอกค่าไปใช้ทำสกิล
 
 use crate::model::{AnimationInfo, ModelSummary};
-use crate::thumbnails::ThumbnailModel;
+use crate::cards::CardModel;
 use crate::MainModel;
 use bevy::prelude::*;
 use bevy_egui::egui::{self, Key};
@@ -32,7 +32,7 @@ impl Default for Playback {
 
 pub fn apply(
     playback: Res<Playback>,
-    mut animations: Query<(&mut Wc3Animation, Has<MainModel>), Without<ThumbnailModel>>,
+    mut animations: Query<(&mut Wc3Animation, Has<MainModel>), Without<CardModel>>,
 ) {
     for (mut animation, is_main) in &mut animations {
         animation.speed = playback.speed;

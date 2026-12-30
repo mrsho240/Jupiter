@@ -46,22 +46,39 @@ pub fn bind(
             bound.loading.push(image.clone());
             image
         } else {
-            let mut image = match game.and_then(|game| game.texture(&texture.path)) {
-                Some(pixels) => to_image(pixels),
-                None => {
-                    bound.missing.push(texture.path.clone());
-                    // เอฟเฟกต์ที่หาภาพไม่เจอให้มองไม่เห็น ดีกว่าเป็นแผ่นขาวบัง
-                    solid_color(if texture.solid { [255; 4] } else { [0; 4] })
-                }
-            };
-            image.sampler = sampler;
-            images.add(image)
+            let wrap = (texture.wrap_width, texture.wrap_height);
+            game_image(&texture.path, wrap, sampler, game, images).unwrap_or_else(|| {
+                bound.missing.push(texture.path.clone());
+                // เอฟเฟกต์ที่หาภาพไม่เจอให้มองไม่เห็น ดีกว่าเป็นแผ่นขาวบัง
+                images.add(solid_color(if texture.solid { [255; 4] } else { [0; 4] }))
+            })
         };
         bound
             .bindings
             .set_slot(Wc3TextureSlot::Bitmap(texture.index), image);
     }
     bound
+}
+
+/// ภาพจากไฟล์เกม ถอดครั้งเดียวแล้วใช้ร่วมกันทุกโมเดล
+pub fn game_image(
+    name: &str,
+    (wrap_width, wrap_height): (bool, bool),
+    sampler: ImageSampler,
+    game: Option<&GameFiles>,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let game = game?;
+    let key = (name.to_lowercase(), wrap_width, wrap_height);
+    let mut known = game.images.lock().unwrap();
+    known
+        .entry(key)
+        .or_insert_with(|| {
+            let mut image = to_image(game.texture(name)?);
+            image.sampler = sampler;
+            Some(images.add(image))
+        })
+        .clone()
 }
 
 /// วิธีอ่านภาพเมื่อตำแหน่งเกินขอบ: วนซ้ำหรือยืดขอบ ตามที่โมเดลกำหนด

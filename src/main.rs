@@ -1,11 +1,11 @@
 // ตอน build --release จะไม่มีหน้าต่างดำโผล่มาด้วย
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cards;
 mod effects;
 mod export;
 mod game_files;
 mod icon;
-mod live;
 mod model;
 mod node_flags;
 mod playback;
@@ -13,7 +13,6 @@ mod power;
 mod tags;
 mod team_color;
 mod textures;
-mod thumbnails;
 mod ui;
 
 use bevy::app::HierarchyPropagatePlugin;
@@ -24,17 +23,17 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseSc
 use bevy::prelude::*;
 use bevy::window::{FileDragAndDrop, PrimaryWindow, WindowResizeConstraints};
 use bevy_egui::{
-    EguiGlobalSettings, EguiPlugin, EguiPreUpdateSet, EguiPrimaryContextPass, EguiUserTextures, PrimaryEguiContext,
+    EguiGlobalSettings, EguiPlugin, EguiPreUpdateSet, EguiPrimaryContextPass, PrimaryEguiContext,
 };
 use bevy_wc3::{
     Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
 };
+use cards::Cards;
 use effects::Effects;
 use game_files::GameFiles;
 use model::{ModelFile, ModelSummary, Sort};
 use tags::Tags;
 use team_color::Team;
-use thumbnails::Thumbnails;
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -233,7 +232,7 @@ fn main() {
         // ลูกทุกตัวของโมเดลที่ถ่ายรูปต้องอยู่ชั้นภาพเดียวกัน
         .add_plugins(HierarchyPropagatePlugin::<RenderLayers>::new(Update))
         .add_message::<OpenModel>()
-        .add_systems(Startup, (setup, thumbnails::setup))
+        .add_systems(Startup, (setup, cards::setup))
         .add_systems(EguiPrimaryContextPass, ui::draw)
         .add_systems(Update, (icon::set, power::update))
         .add_systems(
@@ -252,9 +251,8 @@ fn main() {
                 effects::sync,
                 playback::apply,
                 effects::follow_character,
-                thumbnails::start,
-                thumbnails::work,
-                live::update,
+                cards::assign,
+                cards::update,
                 change_team.run_if(resource_changed::<Team>),
                 orbit_camera,
                 draw_floor,
@@ -279,7 +277,7 @@ fn setup(
             illuminance: 5_000.0,
             ..default()
         },
-        thumbnails::layers_with_main(),
+        cards::layers_with_main(),
         Transform::from_xyz(1.0, -1.0, 2.0).looking_at(Vec3::ZERO, Vec3::Z),
     ));
     // กล้อง 3D วาดเฉพาะพื้นที่ตรงกลาง
@@ -341,8 +339,8 @@ fn receive_background_work(
     mut library: ResMut<Library>,
     mut viewing: ResMut<Viewing>,
     mut open: MessageWriter<OpenModel>,
-    mut pictures: ResMut<Thumbnails>,
-    mut egui_textures: ResMut<EguiUserTextures>,
+    mut cards: ResMut<Cards>,
+    mut commands: Commands,
 ) {
     let found: Vec<Found> = library.receiver.lock().unwrap().try_iter().collect();
     for item in found {
@@ -363,7 +361,7 @@ fn receive_background_work(
                         library.open_game(&folder);
                         if library.game_error.is_none() {
                             save_folder(GAME_FOLDER, &folder);
-                            pictures.redo(&mut egui_textures);
+                            cards.reload(&mut commands);
                             // เปิดโมเดลเดิมซ้ำ เพื่อใส่ texture ที่เพิ่งหาเจอ
                             if let Some(path) = &viewing.path {
                                 open.write(OpenModel(path.clone()));
@@ -594,7 +592,7 @@ fn load_background() -> [u8; 3] {
     read().unwrap_or(DEFAULT_BACKGROUND)
 }
 
-fn save_text(name: &str, text: &str) {
+pub fn save_text(name: &str, text: &str) {
     let Some(file) = settings_file(name) else {
         return;
     };

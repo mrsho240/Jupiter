@@ -5,9 +5,11 @@ mod effects;
 mod export;
 mod game_files;
 mod icon;
+mod live;
 mod model;
 mod node_flags;
 mod playback;
+mod power;
 mod tags;
 mod team_color;
 mod textures;
@@ -22,7 +24,7 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseSc
 use bevy::prelude::*;
 use bevy::window::{FileDragAndDrop, PrimaryWindow, WindowResizeConstraints};
 use bevy_egui::{
-    EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, EguiUserTextures, PrimaryEguiContext,
+    EguiGlobalSettings, EguiPlugin, EguiPreUpdateSet, EguiPrimaryContextPass, EguiUserTextures, PrimaryEguiContext,
 };
 use bevy_wc3::{
     Wc3BevyPlugin, Wc3ModelAsset, Wc3ModelInstance, Wc3TextureBindings,
@@ -233,7 +235,13 @@ fn main() {
         .add_message::<OpenModel>()
         .add_systems(Startup, (setup, thumbnails::setup))
         .add_systems(EguiPrimaryContextPass, ui::draw)
-        .add_systems(Update, icon::set)
+        .add_systems(Update, (icon::set, power::update))
+        .add_systems(
+            PreUpdate,
+            power::drop_repeated_modifiers
+                .after(EguiPreUpdateSet::ProcessInput)
+                .before(EguiPreUpdateSet::BeginPass),
+        )
         .add_systems(
             Update,
             (
@@ -246,6 +254,7 @@ fn main() {
                 effects::follow_character,
                 thumbnails::start,
                 thumbnails::work,
+                live::update,
                 change_team.run_if(resource_changed::<Team>),
                 orbit_camera,
                 draw_floor,

@@ -2,6 +2,7 @@
 
 use crate::model::{self, ModelSummary};
 use crate::team_color::Team;
+use crate::live::Live;
 use crate::{settings_file, textures, Library};
 use bevy::app::Propagate;
 use bevy::asset::{LoadState, RenderAssetUsages};
@@ -19,28 +20,32 @@ use bevy_wc3::{Wc3Animation, Wc3ModelAsset, Wc3ModelInstance, Wc3NodeCamera};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::{fs, thread};
 
-const SIZE: u32 = 256;
+pub const SIZE: u32 = 256;
 /// จำนวนรูปที่ทำพร้อมกัน แต่ละช่องมีกล้องและชั้นภาพของตัวเอง
-const SLOTS: usize = 4;
+pub const SLOTS: usize = 4;
 /// จำนวนรูปที่เก็บในหน่วยความจำ
 const KEEP: usize = 300;
 const FOLDER: &str = "thumbnails";
-const BACKGROUND: Color = Color::srgb(0.165, 0.13, 0.105);
+/// พื้นที่สูงสุดในเครื่องที่ให้รูปใช้ เกินแล้วลบรูปที่ไม่ได้ใช้นานสุดก่อน
+const MAX_DISK: u64 = 100 * 1024 * 1024;
+pub const BACKGROUND: Color = Color::srgb(0.165, 0.13, 0.105);
 
 /// ชั้นภาพของช่อง กล้องหลัก (ชั้น 0) มองไม่เห็น
-fn layer(slot: usize) -> RenderLayers {
+pub fn layer(slot: usize) -> RenderLayers {
     RenderLayers::layer(slot + 1)
 }
 
 /// ชั้นภาพทั้งหมด สำหรับแสงหลัก
 pub fn layers_with_main() -> RenderLayers {
-    RenderLayers::from_iter(0..=SLOTS)
+    // +1 คือช่องของการ์ดที่เล่นสด
+    RenderLayers::from_iter(0..=SLOTS + 1)
 }
 
 /// วางแต่ละช่องไว้ไกลกัน แสงจากโมเดลจะได้ไม่ไปโดนตัวอื่น
-fn place(slot: usize) -> Vec3 {
+pub fn place(slot: usize) -> Vec3 {
     Vec3::new(0.0, 0.0, -50_000.0 * (slot + 1) as f32)
 }
 
@@ -52,6 +57,8 @@ pub struct Thumbnails {
     failed: HashSet<PathBuf>,
     slots: [Option<Job>; SLOTS],
     targets: Vec<Handle<Image>>,
+    /// การ์ดที่เมาส์ชี้อยู่ เล่น animation สด
+    pub live: Live,
     /// เคยถ่ายติดแล้ว แปลว่าการ์ดจอพร้อม รูปที่ว่างหลังจากนี้คือว่างจริง
     proven: bool,
 }
@@ -91,6 +98,11 @@ impl Thumbnails {
         self.ready.get(path).map(|(_, id)| *id)
     }
 
+    /// กำลังทำรูปหรือเล่นสดอยู่
+    pub fn busy(&self) -> bool {
+        self.live.active() || self.slots.iter().any(Option::is_some)
+    }
+
     pub fn failed(&self, path: &Path) -> bool {
         self.failed.contains(path)
     }
@@ -107,7 +119,14 @@ impl Thumbnails {
     }
 }
 
-pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+pub fn setup(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut egui_textures: ResMut<EguiUserTextures>,
+) {
+    if let Some(folder) = settings_file(FOLDER) {
+        thread::spawn(move || clean_up(&folder, MAX_DISK));
+    }
     let mut targets = Vec::new();
     for slot in 0..SLOTS {
         let target = images.add(Image::new_target_texture(
@@ -132,12 +151,14 @@ pub fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         ));
         targets.push(target);
     }
+    let live = Live::new(&mut commands, &mut images, &mut egui_textures);
     commands.insert_resource(Thumbnails {
         wanted: Vec::new(),
         ready: HashMap::new(),
         failed: HashSet::new(),
         slots: [const { None }; SLOTS],
         targets,
+        live,
         proven: false,
     });
 }
@@ -148,6 +169,64 @@ fn cache_file(path: &Path) -> Option<PathBuf> {
     let mut hasher = DefaultHasher::new();
     (path, details.len(), details.modified().ok()?, SIZE).hash(&mut hasher);
     Some(settings_file(FOLDER)?.join(format!("{:016x}.png", hasher.finish())))
+}
+
+/// จดว่ารูปนี้เพิ่งใช้ จะได้ไม่โดนลบก่อน (วันละครั้งพอ)
+fn mark_used(file: &Path) {
+    let old = fs::metadata(file)
+        .and_then(|details| details.modified())
+        .is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() > 24 * 60 * 60));
+    if old && let Ok(file) = fs::File::options().write(true).open(file) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+/// ลบรูปที่ไม่ได้ใช้นานสุดจนขนาดรวมไม่เกินที่กำหนด
+fn clean_up(folder: &Path, limit: u64) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    let mut pictures: Vec<(SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "png"))
+        .filter_map(|entry| {
+            let details = entry.metadata().ok()?;
+            Some((details.modified().ok()?, details.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = pictures.iter().map(|(_, size, _)| size).sum();
+    pictures.sort();
+    for (_, size, path) in pictures {
+        if total <= limit {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total -= size;
+        }
+    }
+}
+
+/// มุมกล้องของการ์ด ใช้ทั้งรูปนิ่งและตอนเล่นสด ภาพจะได้ไม่กระโดด
+pub fn view(summary: &ModelSummary, slot: usize) -> Transform {
+    // เอฟเฟกต์มักเป็นแผ่นแบนบนพื้น ต้องมองจากมุมสูง
+    let height = if is_effect(summary) { 1.2 } else { 0.25 };
+    let direction = Vec3::new(1.0, -0.35, height).normalize();
+    let target = place(slot) + summary.center;
+    Transform::from_translation(target + direction * summary.radius * 2.4)
+        .looking_at(target, Vec3::Z)
+}
+
+fn is_effect(summary: &ModelSummary) -> bool {
+    summary.vertices < 200
+}
+
+/// ท่าที่ใช้แสดงในการ์ด
+pub fn stand(summary: &ModelSummary) -> usize {
+    summary
+        .animations
+        .iter()
+        .position(|a| a.name.to_lowercase().starts_with("stand"))
+        .unwrap_or(0)
 }
 
 /// เลือกโมเดลถัดไปที่ต้องทำรูป
@@ -176,6 +255,7 @@ pub fn start(
         let free = thumbnails.slots.iter().position(Option::is_none);
         let cache = cache_file(&path);
         if let Some(file) = cache.as_ref().filter(|file| file.is_file()) {
+            mark_used(file);
             let image: Handle<Image> = assets.load(file.clone());
             let id = egui_textures.add_image(EguiTextureHandle::Strong(image.clone()));
             thumbnails.ready.insert(path, (image, id));
@@ -239,26 +319,15 @@ pub fn work(
                         ThumbnailModel,
                     ))
                     .id();
-                let is_effect = summary.vertices < 200;
-                // เอฟเฟกต์มักเป็นแผ่นแบนบนพื้น ต้องมองจากมุมสูง
-                let height = if is_effect { 1.2 } else { 0.25 };
-                let direction = Vec3::new(1.0, -0.35, height).normalize();
-                let target = place(slot) + summary.center;
-                *view = Transform::from_translation(target + direction * summary.radius * 2.4)
-                    .looking_at(target, Vec3::Z);
+                *view = self::view(&summary, slot);
                 camera.is_active = true;
-                let sequence = summary
-                    .animations
-                    .iter()
-                    .position(|a| a.name.to_lowercase().starts_with("stand"))
-                    .unwrap_or(0);
                 job.step = Step::Drawing {
                     root,
                     model,
                     textures: bound.loading,
-                    sequence,
+                    sequence: stand(&summary),
                     posed: None,
-                    is_effect,
+                    is_effect: is_effect(&summary),
                     attempts: 0,
                     last: None,
                     capturing: false,
@@ -404,4 +473,31 @@ fn finish(
     let handle = images.add(image);
     let id = egui_textures.add_image(EguiTextureHandle::Strong(handle.clone()));
     thumbnails.ready.insert(job.path, (handle, id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn clean_up_removes_the_oldest_pictures_first() {
+        let folder = std::env::temp_dir().join(format!("jupiter-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        for (name, days) in [("new.png", 1), ("oldest.png", 9), ("old.png", 5), ("note.txt", 30)] {
+            let path = folder.join(name);
+            fs::write(&path, [0; 100]).unwrap();
+            let time = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        mark_used(&folder.join("old.png"));
+        clean_up(&folder, 250);
+        assert!(!folder.join("oldest.png").exists());
+        clean_up(&folder, 150);
+        assert!(!folder.join("new.png").exists(), "old.png was used more recently");
+        assert!(folder.join("old.png").exists() && folder.join("note.txt").exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
 }
